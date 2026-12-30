@@ -21,6 +21,11 @@ lsd_notify_auth:
     username: "${LSD_NOTIFY_AUTH_USER}"
     password: "${LSD_NOTIFY_AUTH_PASS}"
 
+# slack logging
+logging:
+  slack_token: "${LOGGING_SLACK_TOKEN}"
+  slack_channel: "${LOGGING_SLACK_CHANNEL}"
+
 
 # LCP Server
 
@@ -40,7 +45,7 @@ license:
     links:
         status: "${LSD_BASE_URL}/licenses/{license_id}/status"     
         hint: "${FRONTEND_BASE_URL}/static/hint.html"
-        publication: "${LCP_BASE_URL}/contents/{publication_id}" 
+        publication: "${STORAGE_BASE_URL}/{publication_id}" 
 
 
 # LSD Server
@@ -57,6 +62,9 @@ license_status:
     return: true
     renting_days: 60
     renew_days: 7
+    renew_expired: true
+    # new in v1.10.0: the number of days of the extension is based on the current timestamp, not the current end date
+    renew_from_now: true
 
 
 # Frontend Server
@@ -71,4 +79,4 @@ frontend:
     encrypted_repository: "${FRONTEND_ENCRYPTED_PATH}"
     provider_uri: "${FRONTEND_PROVIDER_URI}"
     right_print: 10
-    right_copy: 2000
+    right_copy: 4000

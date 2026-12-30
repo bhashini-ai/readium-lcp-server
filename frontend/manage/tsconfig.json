@@ -10,6 +10,8 @@
     "noImplicitAny": true,
     "suppressImplicitAnyIndexErrors": true,
     "outDir": "dist/app",
+    "skipDefaultLibCheck": true,
+    "skipLibCheck": true,
     "typeRoots": [
       "node_modules/@types",
       "./typings"
@@ -20,6 +22,7 @@
     ],
   "exclude": [
         "node_modules",
-        "**/*.spec.ts"
+        "**/*.spec.ts",
+        "node_modules/@types/jasmine/index.d.ts"
   ]
 }

@@ -25,16 +25,29 @@ frontend_manage=frontend/manage
 ifeq ($(UNAME_S), Linux)
 # NODE_URL="https://nodejs.org/dist/v$(NODE_VERSION)/node-v$(NODE_VERSION)-linux-arm64.tar.xz"
 	SED_I=sed -i
+	GOSTATIC=-x -ldflags '-linkmode external -w -extldflags -static'
 else
 # NODE_URL="https://nodejs.org/dist/v$(NODE_VERSION)/node-v$(NODE_VERSION)-darwin-arm64.tar.xz"
 	SED_I=sed -i ''
+	GOSTATIC=
 endif
 
 #LDFLAGS=-extldflags=-static
 LDFLAGS=
 
-#amd64
-CC=GOARCH=arm64 go install -x -ldflags '-linkmode external -w -extldflags "-static"'
+MYARCH:=$(shell arch)
+ifeq ($(MYARCH), arm64)
+	GOARCH=arm64
+else
+ifeq ($(MYARCH), aarch64)
+	GOARCH=arm64
+else
+#i386
+	GOARCH=amd64
+endif
+endif
+
+CC=GOPATH=$(GOPATH) GOARCH=$(GOARCH) go install $(GOSTATIC)
  #-ldflags="$(LDFLAGS)"
 
 #node
@@ -60,16 +73,24 @@ clean:
 # 	open $(NODE_URL)
 
 prepare:
+	echo "UNAME $(UNAME_S)"
+	echo "ARCH $(MYARCH)"
+	echo "GOARCH $(GOARCH)"
+	echo "PATH $(PATH)"
+	go version && go env
 	mkdir -p $(BUILD_DIR)
 	mkdir -p $(BUILD_DIR)/cert
 	mkdir -p $(BUILD_DIR)/db
-	mkdir -p $(BUILD_DIR)/files
+#	mkdir -p $(BUILD_DIR)/files
 	mkdir -p $(BUILD_DIR)/files/storage
+	mkdir -p $(BUILD_DIR)/files/encrypted
+	mkdir -p $(BUILD_DIR)/files/master
 	cp $(ROOT_DIR)/test/cert/cert-edrlab-test.pem $(BUILD_DIR)/cert/.
 	cp $(ROOT_DIR)/test/cert/privkey-edrlab-test.pem $(BUILD_DIR)/cert/.
 	mkdir -p $(BUILD_DIR)/log
 	mkdir -p $(BUILD_DIR)/frontend/manage
 	sed 's~<LCP_HOME>~$(BUILD_DIR)~g' < $(ROOT_DIR)/test/config.yaml > $(BUILD_DIR)/config.yaml
+	# sed 's~basic~2.x~g' < $(BUILD_DIR)/config_BASIC.yaml > $(BUILD_DIR)/config.yaml && rm $(BUILD_DIR)/config_BASIC.yaml
 	echo "adm_username:\$$apr1\$$bxwn8jim\$$kbfYFRgbBlKDWpAvd2tHW." > $(BUILD_DIR)/htpasswd
 	@if [ "$(BUILD_PROD)" = "true" ]; then\
 		echo "COPY $(LIBUSERKEY_PATH)"; 																			\
@@ -82,32 +103,35 @@ prepare:
 	fi
 
 $(lcpencrypt): prepare
-	GOPATH=$(GOPATH) $(CC) ./$@
+	$(CC) ./$@
 
 $(lcpserver): prepare
-	GOPATH=$(GOPATH) CGO_ENABLED=1 $(CC) ./$@
+	CGO_ENABLED=1 $(CC) ./$@
 
 $(lsdserver): prepare
-	GOPATH=$(GOPATH) $(CC) ./$@
+	$(CC) ./$@
 
 $(frontend): prepare
-	GOPATH=$(GOPATH) $(CC) ./$@
+	$(CC) ./$@
 
 $(frontend_manage): prepare
 		cd ./$@ \
 		&& cp package.json package.json.backup \
 		&& $(SED_I) '/\"lite-server\"\:/d' package.json \
 		&& $(SED_I) 's/git\:/https\:/g' package.json \
-		&& npm install --legacy-peer-deps \
+		&& node --version \
+		&& npm --version \
+		&& npm i --legacy-peer-deps \
 		&& npm update \
 		&& npm run clean \
 		&& npm run build-css \
 		&& npm run copy-templates \
 		&& $(SED_I) '/es2015/d' node_modules/@types/node/index.d.ts \
+		&& rm -rf node_modules/@types/jasmine \
+		&& node_modules/.bin/tsc --version \
 		&& node_modules/.bin/tsc \
 		&& mv package.json.backup package.json \
 		&& cp -r . $(BUILD_DIR)/frontend/manage/.
-		
 
 run:
 	rm -f $(BUILD_DIR)/run.sh

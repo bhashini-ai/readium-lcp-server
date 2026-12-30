@@ -1,4 +1,4 @@
-FROM ubuntu:20.04 as box
+FROM debian:stable as box
 
 WORKDIR /lcp
 COPY . /lcp/.
@@ -8,15 +8,41 @@ ARG LIBUSERKEY_PATH=/docker/dummy
 ARG USERKEYH_PATH=/docker/dummy
 ARG USERKEYGO_PATH=/docker/dummy
 
-COPY $LIBUSERKEY_PATH $LIBUSERKEY_PATH
-COPY $USERKEYH_PATH $USERKEYH_PATH
-COPY $USERKEYGO_PATH $USERKEYGO_PATH
+COPY $LIBUSERKEY_PATH /libuserkey.a
+COPY $USERKEYH_PATH /userkey.h
+COPY $USERKEYGO_PATH /user_key.go
 
-# RUN apk add build-base
+RUN set -x; \
+echo $CONTAINER_TIMEZONE && \
+arch && \
+uname && \
+date && \
+# https://forums.docker.com/t/hash-sum-mismatch-writing-more-data-as-expected/45940/2
+# https://github.com/jenkinsci/docker/issues/543#issuecomment-2568210821
+echo "Acquire::http::Pipeline-Depth 0;" >> /etc/apt/apt.conf.d/99fixbadproxy && \
+echo "Acquire::http::No-Cache true;" >> /etc/apt/apt.conf.d/99fixbadproxy && \
+echo "Acquire::BrokenProxy    true;" >> /etc/apt/apt.conf.d/99fixbadproxy && \
+apt-get -y update && \
+ln -snf /usr/share/zoneinfo/$CONTAINER_TIMEZONE /etc/localtime && \
+echo $CONTAINER_TIMEZONE > /etc/timezone && \
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tzdata && \
+DEBIAN_FRONTEND=noninteractive apt-get install -y curl wget git python3 build-essential bsdmainutils && \
+curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \
+apt-get install -y nodejs && \
+wget -O go.tgz "https://go.dev/dl/go1.24.4.linux-amd64.tar.gz" && \
+tar -C /usr/local -xzf go.tgz && \
+rm go.tgz
 
-RUN arch && uname && apt-get -y update && apt-get -y upgrade && echo $CONTAINER_TIMEZONE && ln -snf /usr/share/zoneinfo/$CONTAINER_TIMEZONE /etc/localtime && echo $CONTAINER_TIMEZONE > /etc/timezone && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tzdata && apt-get install -y make curl git python build-essential golang bsdmainutils && curl -fsSL https://deb.nodesource.com/setup_18.x | bash && apt-get install -y nodejs
+ENV GOROOT=/usr/local/go
+ENV PATH=$GOROOT/bin:$PATH
+RUN echo $PATH && echo ${PATH}
+RUN which go && whereis go && go version && go env && node -v && npm -v
 
-RUN make BUILD_PROD=${BUILD_PROD} LIBUSERKEY_PATH=${LIBUSERKEY_PATH} USERKEYH_PATH=${USERKEYH_PATH} USERKEYGO_PATH=${USERKEYGO_PATH} lcpserver && ls -als -R /lcp/build/bin
+#node=v22.17.0
+#npm=10.9.2
+
+# RUN CGO_ENABLED=1 GOPATH=/lcp/build GOARCH=amd64 go install -x -ldflags '-linkmode external -w -extldflags -static' ./lcpserver
+RUN make BUILD_PROD=${BUILD_PROD} LIBUSERKEY_PATH=/libuserkey.a USERKEYH_PATH=/userkey.h USERKEYGO_PATH=/user_key.go lcpserver && ls -als -R /lcp/build/bin
 
 RUN make lsdserver && ls -als -R /lcp/build/bin
 
@@ -37,10 +63,12 @@ ARG PRIVATE_KEY_PATH=/test/cert/privkey-edrlab-test.pem
 ARG CERTIFICATE_PATH=/test/cert/cert-edrlab-test.pem
 ARG CONFIG_PATH=/docker/config.yaml
 ARG PROFILE=basic
+ARG LOGGING_SLACK_TOKEN=""
+ARG LOGGING_SLACK_CHANNEL=""
 
 COPY $PRIVATE_KEY_PATH /privkey.pem
 COPY $CERTIFICATE_PATH /cert.pem
-COPY $I18N /i18n
+#COPY $I18N /i18n
 COPY $AUTH_FILE /htpasswd
 
 # envsubst in inittab once
@@ -95,9 +123,16 @@ ENV PORT=8080
 
 ENV BASE_URL=http://127.0.0.1:8080/frontend/
 
+ENV STORAGE_BASE_URL=http://127.0.0.1:8080/storage
+
+ENV LOGGING_SLACK_TOKEN=$LOGGING_SLACK_TOKEN
+ENV LOGGING_SLACK_CHANNEL=$LOGGING_SLACK_CHANNEL
+
 COPY /docker/nginx.conf.template /etc/nginx/templates/default.conf.template
 
-RUN apk --update add --no-cache libc6-compat gettext sed ca-certificates openssl && update-ca-certificates && ls -als /usr/bin/lcpserver && ls -als /usr/bin/lsdserver && ls -als /usr/bin/frontend && ls -als /frontend/manage/ && ls -als /usr/bin/
+RUN apk --update add --no-cache libc6-compat gettext sed ca-certificates openssl && \
+sed -i 's/\r$//' /init.sh /etc/inittab /etc/nginx/templates/default.conf.template && \
+update-ca-certificates && ls -als /usr/bin/lcpserver && ls -als /usr/bin/lsdserver && ls -als /usr/bin/frontend && ls -als /frontend/manage/ && ls -als /usr/bin/
 #RUN ldd /usr/bin/lcpserver
 #RUN ldd /usr/bin/lsdserver
 #RUN ldd /usr/bin/frontend
