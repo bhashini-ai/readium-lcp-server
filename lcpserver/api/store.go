@@ -20,6 +20,7 @@ import (
 
 	"github.com/readium/readium-lcp-server/api"
 	"github.com/readium/readium-lcp-server/index"
+	"github.com/readium/readium-lcp-server/internal/database"
 	"github.com/readium/readium-lcp-server/license"
 	"github.com/readium/readium-lcp-server/logging"
 	"github.com/readium/readium-lcp-server/pack"
@@ -82,6 +83,10 @@ func cleanupTempFile(f *os.File) {
 // A temporary file is created, then deleted after the content has been stored.
 // This function is using an async task.
 func StoreContent(w http.ResponseWriter, r *http.Request, s Server) {
+	if index.PostgreSQL(s.Index()) {
+		http.Error(w, "Use immutable publication registration", http.StatusMethodNotAllowed)
+		return
+	}
 
 	vars := mux.Vars(r)
 
@@ -123,6 +128,7 @@ func AddContent(w http.ResponseWriter, r *http.Request, s Server) {
 	err := decoder.Decode(&encrypted)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
 	// get the content ID in the url
 	contentID := vars["content_id"]
@@ -134,6 +140,11 @@ func AddContent(w http.ResponseWriter, r *http.Request, s Server) {
 	// add a log
 	logging.Print("Add publication " + contentID)
 
+	if index.PostgreSQL(s.Index()) && (encrypted.StorageMode != Storage_fs && encrypted.StorageMode != Storage_s3 ||
+		encrypted.ContentID != "" && encrypted.ContentID != contentID || len(encrypted.ContentKey) != 32 || encrypted.Output == "" || encrypted.Size <= 0 || encrypted.Checksum == "") {
+		http.Error(w, "Register an already stored encrypted publication", http.StatusBadRequest)
+		return
+	}
 	// if the encrypted publication has not been already stored by lcpencrypt
 	if encrypted.StorageMode == Storage_none {
 
@@ -158,6 +169,10 @@ func AddContent(w http.ResponseWriter, r *http.Request, s Server) {
 	// or update the database with a new content key and file location if the content id already exists
 	var c index.Content
 	c, err = s.Index().Get(contentID)
+	if err != nil && err != index.ErrNotFound {
+		http.Error(w, "Cannot read publication", http.StatusServiceUnavailable)
+		return
+	}
 	c.EncryptionKey = encrypted.ContentKey
 	// the Location field contains either the file name (useful during download)
 	// or the storage URL of the encrypted, depending the storage mode.
@@ -178,6 +193,10 @@ func AddContent(w http.ResponseWriter, r *http.Request, s Server) {
 		err = s.Index().Update(c)
 		code = http.StatusOK
 	}
+	if err == database.ErrConflict {
+		http.Error(w, "Content ID already registered with different data", http.StatusConflict)
+		return
+	}
 	if err != nil { //if db not updated
 		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
 		return
@@ -193,7 +212,15 @@ func ListContents(w http.ResponseWriter, r *http.Request, s Server) {
 	fn := s.Index().List()
 	contents := make([]index.Content, 0)
 
-	for it, err := fn(); err == nil; it, err = fn() {
+	for {
+		it, err := fn()
+		if err == index.ErrNotFound {
+			break
+		}
+		if err != nil {
+			http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		contents = append(contents, it)
 	}
 
@@ -264,6 +291,10 @@ func GetContent(w http.ResponseWriter, r *http.Request, s Server) {
 
 // DeleteContent deletes a record
 func DeleteContent(w http.ResponseWriter, r *http.Request, s Server) {
+	if index.PostgreSQL(s.Index()) {
+		http.Error(w, "Immutable publication", http.StatusMethodNotAllowed)
+		return
+	}
 
 	// get the content id from the calling url
 	vars := mux.Vars(r)

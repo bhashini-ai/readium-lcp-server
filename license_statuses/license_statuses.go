@@ -7,6 +7,7 @@ package licensestatuses
 import (
 	"database/sql"
 	"errors"
+	"github.com/readium/readium-lcp-server/internal/database"
 	"log"
 	"time"
 
@@ -27,7 +28,7 @@ type LicenseStatuses interface {
 }
 
 type dbLicenseStatuses struct {
-	db               *sql.DB
+	db               database.DB
 	dbGet            *sql.Stmt
 	dbList           *sql.Stmt
 	dbGetByLicenseID *sql.Stmt
@@ -43,7 +44,11 @@ func (i dbLicenseStatuses) GetByID(id int) (*LicenseStatus, error) {
 	var statusUpdate *time.Time
 
 	row := i.dbGet.QueryRow(id)
-	err := row.Scan(&ls.ID, &statusDB, &licenseUpdate, &statusUpdate, &ls.DeviceCount, &potentialRightsEnd, &ls.LicenseRef, &ls.CurrentEndLicense)
+	dest := []interface{}{&ls.ID, &statusDB, &licenseUpdate, &statusUpdate, &ls.DeviceCount, &potentialRightsEnd, &ls.LicenseRef, &ls.CurrentEndLicense}
+	if i.db.Postgres {
+		dest = append(dest, &ls.Revision)
+	}
+	err := row.Scan(dest...)
 
 	if err == nil {
 		status.GetStatus(statusDB, &ls.Status)
@@ -87,7 +92,26 @@ func (i dbLicenseStatuses) Add(ls LicenseStatus) error {
 		if ls.PotentialRights != nil && ls.PotentialRights.End != nil && !(*ls.PotentialRights.End).IsZero() {
 			end = ls.PotentialRights.End
 		}
-		_, err = i.db.Exec(`INSERT INTO license_status 
+		if i.db.Postgres {
+			if ls.LicenseRef == "" || ls.Updated.License == nil || ls.Updated.License.IsZero() {
+				return database.ErrConflict
+			}
+			var id int
+			err = i.db.QueryRow(`INSERT INTO license_status(status,license_updated,status_updated,device_count,potential_rights_end,license_ref,rights_end,original_issued,original_end)
+ VALUES ($1,$2,$3,$4,$5,$6,$7,$2,$7)
+ ON CONFLICT (license_ref) DO UPDATE SET license_ref=excluded.license_ref
+ WHERE license_status.original_issued=excluded.original_issued
+ AND license_status.original_end IS NOT DISTINCT FROM excluded.original_end RETURNING id`,
+				statusDB, ls.Updated.License, ls.Updated.Status, ls.DeviceCount, end, ls.LicenseRef, ls.CurrentEndLicense).Scan(&id)
+			if err == sql.ErrNoRows {
+				return database.ErrConflict
+			}
+			if err != nil {
+				return database.ErrUnavailable
+			}
+			return nil
+		}
+		_, err = i.db.Exec(`INSERT INTO license_status
 		(status, license_updated, status_updated, device_count, potential_rights_end, license_ref,  rights_end)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 			statusDB, ls.Updated.License, ls.Updated.Status, ls.DeviceCount, end, ls.LicenseRef, ls.CurrentEndLicense)
@@ -102,7 +126,7 @@ func (i dbLicenseStatuses) List(deviceLimit int64, limit int64, offset int64) fu
 
 	var rows *sql.Rows
 	var err error
-	driver, _ := config.GetDatabase(config.Config.LsdServer.Database)
+	driver := i.db.Driver(config.Config.LsdServer.Database)
 	if driver == "mssql" {
 		rows, err = i.dbList.Query(deviceLimit, offset, limit)
 	} else {
@@ -125,8 +149,11 @@ func (i dbLicenseStatuses) List(deviceLimit int64, limit int64, offset int64) fu
 				status.GetStatus(statusDB, &ls.Status)
 			}
 		} else {
+			err = rows.Err()
 			rows.Close()
-			err = ErrNotFound
+			if err == nil {
+				err = ErrNotFound
+			}
 		}
 		return ls, err
 	}
@@ -142,7 +169,11 @@ func (i dbLicenseStatuses) GetByLicenseID(licenseID string) (*LicenseStatus, err
 	var statusUpdate *time.Time
 
 	row := i.dbGetByLicenseID.QueryRow(licenseID)
-	err := row.Scan(&ls.ID, &statusDB, &licenseUpdate, &statusUpdate, &ls.DeviceCount, &potentialRightsEnd, &ls.LicenseRef, &ls.CurrentEndLicense)
+	dest := []interface{}{&ls.ID, &statusDB, &licenseUpdate, &statusUpdate, &ls.DeviceCount, &potentialRightsEnd, &ls.LicenseRef, &ls.CurrentEndLicense}
+	if i.db.Postgres {
+		dest = append(dest, &ls.Revision)
+	}
+	err := row.Scan(dest...)
 
 	if err == nil {
 		status.GetStatus(statusDB, &ls.Status)
@@ -190,6 +221,21 @@ func (i dbLicenseStatuses) Update(ls LicenseStatus) error {
 		potentialRightsEnd = ls.PotentialRights.End
 	}
 
+	if i.db.Postgres {
+		tx, err := i.lock(ls)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err = checkPending(tx, ls.ID); err != nil {
+			return err
+		}
+		_, err = tx.Exec("UPDATE license_status SET status=$1,license_updated=$2,status_updated=$3,device_count=$4,potential_rights_end=$5,rights_end=$6,revision=revision+1 WHERE id=$7", statusInt, ls.Updated.License, ls.Updated.Status, ls.DeviceCount, potentialRightsEnd, ls.CurrentEndLicense, ls.ID)
+		if err != nil || tx.Commit() != nil {
+			return database.ErrUnavailable
+		}
+		return nil
+	}
 	var result sql.Result
 	result, err = i.db.Exec(`UPDATE license_status SET status=?, license_updated=?, status_updated=?, 
 	device_count=?,potential_rights_end=?, rights_end=?  WHERE id=?`,
@@ -204,9 +250,10 @@ func (i dbLicenseStatuses) Update(ls LicenseStatus) error {
 }
 
 // Open defines scripts for queries & create table license_status if it does not exist
-func Open(db *sql.DB) (l LicenseStatuses, err error) {
+func Open(raw *sql.DB) (l LicenseStatuses, err error) {
+	db := database.Wrap(raw)
 
-	driver, _ := config.GetDatabase(config.Config.LsdServer.Database)
+	driver := db.Driver(config.Config.LsdServer.Database)
 
 	// if sqlite, create the license table if it does not exist
 	if driver == "sqlite3" {
@@ -217,7 +264,11 @@ func Open(db *sql.DB) (l LicenseStatuses, err error) {
 		}
 	}
 
-	dbGet, err := db.Prepare("SELECT * FROM license_status WHERE id = ?")
+	fields := "id,status,license_updated,status_updated,device_count,potential_rights_end,license_ref,rights_end"
+	if db.Postgres {
+		fields += ",revision"
+	}
+	dbGet, err := db.Prepare("SELECT " + fields + " FROM license_status WHERE id = ?")
 	if err != nil {
 		return
 	}
@@ -235,7 +286,7 @@ func Open(db *sql.DB) (l LicenseStatuses, err error) {
 		return
 	}
 
-	dbGetByLicenseID, err := db.Prepare("SELECT * FROM license_status where license_ref = ?")
+	dbGetByLicenseID, err := db.Prepare("SELECT " + fields + " FROM license_status where license_ref = ?")
 	if err != nil {
 		return
 	}

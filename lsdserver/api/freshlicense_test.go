@@ -5,7 +5,8 @@
 package apilsd
 
 import (
-	"log"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/readium/readium-lcp-server/config"
@@ -16,13 +17,16 @@ var LicenseID string = "812bbfe8-9a57-4b14-b8f3-4e0fc6e841c0"
 
 func TestGetUserData(t *testing.T) {
 
-	// enter here a valid URL
-	config.Config.LsdServer.UserDataUrl = "http://xx.xx.xx.xx:pppp/aaaaa/{license_id}/aaaa"
-	// enter here valid credentials
-	config.Config.CMSAccessAuth.Username = "xxxxx"
-	config.Config.CMSAccessAuth.Password = "xxxxx"
-
-	log.Println("username ", config.Config.CMSAccessAuth.Username)
+	old := config.Config
+	defer func() { config.Config = old }()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/users/"+LicenseID {
+			t.Error("unexpected CMS request")
+		}
+		w.Write([]byte(`{"name":"Example"}`))
+	}))
+	defer srv.Close()
+	config.Config.LsdServer.UserDataUrl = srv.URL + "/users/{license_id}"
 
 	userData, err := getUserData(LicenseID)
 	if err != nil {
@@ -62,11 +66,16 @@ func TestInitPartialLicense(t *testing.T) {
 
 func TestFetchLicense(t *testing.T) {
 
-	// enter here a valid URL
-	config.Config.LcpServer.PublicBaseUrl = "http://xx.xx.xx.xx:pppp"
-	// enter here valid credentials
-	config.Config.LcpUpdateAuth.Username = "xxxx"
-	config.Config.LcpUpdateAuth.Password = "xxxx"
+	old := config.Config
+	defer func() { config.Config = old }()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/licenses/"+LicenseID {
+			t.Error("unexpected license request")
+		}
+		w.Write([]byte(`{"id":"fixture"}`))
+	}))
+	defer srv.Close()
+	config.Config.LcpServer.PublicBaseUrl = srv.URL
 
 	userData := UserData{
 		ID:             "123-123-123",
@@ -78,7 +87,10 @@ func TestFetchLicense(t *testing.T) {
 
 	plic, _ := initPartialLicense(LicenseID, userData)
 
-	_, err := fetchLicense(plic)
+	body, err := fetchLicense(plic)
+	if string(body) != `{"id":"fixture"}` {
+		t.Error("unexpected fresh license")
+	}
 	if err != nil {
 		t.Error(err.Error())
 		t.FailNow()

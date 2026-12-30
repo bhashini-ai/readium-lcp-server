@@ -7,6 +7,7 @@ package transactions
 import (
 	"database/sql"
 	"errors"
+	"github.com/readium/readium-lcp-server/internal/database"
 	"log"
 	"time"
 
@@ -45,7 +46,7 @@ type Event struct {
 }
 
 type dbTransactions struct {
-	db                      *sql.DB
+	db                      database.DB
 	dbGet                   *sql.Stmt
 	dbGetByStatusID         *sql.Stmt
 	dbCheckDeviceStatus     *sql.Stmt
@@ -92,8 +93,11 @@ func (i dbTransactions) GetByLicenseStatusId(licenseStatusFk int) func() (Event,
 				e.Type = status.EventTypes[typeInt]
 			}
 		} else {
+			err = rows.Err()
 			rows.Close()
-			err = ErrNotFound
+			if err == nil {
+				err = ErrNotFound
+			}
 		}
 		return e, err
 	}
@@ -112,8 +116,11 @@ func (i dbTransactions) ListRegisteredDevices(licenseStatusFk int) func() (Devic
 		if rows.Next() {
 			err = rows.Scan(&d.DeviceId, &d.DeviceName, &d.Timestamp)
 		} else {
+			err = rows.Err()
 			rows.Close()
-			err = ErrNotFound
+			if err == nil {
+				err = ErrNotFound
+			}
 		}
 		return d, err
 	}
@@ -137,9 +144,10 @@ func (i dbTransactions) CheckDeviceStatus(licenseStatusFk int, deviceId string) 
 }
 
 // Open defines scripts for queries & create the 'event' table if it does not exist
-func Open(db *sql.DB) (t Transactions, err error) {
+func Open(raw *sql.DB) (t Transactions, err error) {
+	db := database.Wrap(raw)
 
-	driver, _ := config.GetDatabase(config.Config.LsdServer.Database)
+	driver := db.Driver(config.Config.LsdServer.Database)
 
 	// if sqlite, create the event table in the lsd db if it does not exist
 	if driver == "sqlite3" {

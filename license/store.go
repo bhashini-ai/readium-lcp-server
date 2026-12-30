@@ -8,6 +8,7 @@ package license
 import (
 	"database/sql"
 	"errors"
+	"github.com/readium/readium-lcp-server/internal/database"
 	"log"
 	"time"
 
@@ -27,7 +28,7 @@ type Store interface {
 }
 
 type sqlStore struct {
-	db                *sql.DB
+	db                database.DB
 	dbGetByID         *sql.Stmt
 	dbList            *sql.Stmt
 	dbListByContentID *sql.Stmt
@@ -37,9 +38,17 @@ type sqlStore struct {
 // pageNum starts at 0
 func (s *sqlStore) ListAll(pageSize int, pageNum int) func() (LicenseReport, error) {
 
+	if s.db.Postgres && pageSize == 0 {
+		// The Books readiness probe must not pass against a demoted primary.
+		var writable bool
+		err := s.db.QueryRow("SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean").Scan(&writable)
+		if err != nil || !writable {
+			return func() (LicenseReport, error) { return LicenseReport{}, database.ErrUnavailable }
+		}
+	}
 	var rows *sql.Rows
 	var err error
-	driver, _ := config.GetDatabase(config.Config.LcpServer.Database)
+	driver := s.db.Driver(config.Config.LcpServer.Database)
 	if driver == "mssql" {
 		rows, err = s.dbList.Query(pageNum*pageSize, pageSize)
 	} else {
@@ -57,8 +66,11 @@ func (s *sqlStore) ListAll(pageSize int, pageNum int) func() (LicenseReport, err
 			err = rows.Scan(&l.ID, &l.User.ID, &l.Provider, &l.Issued, &l.Updated,
 				&l.Rights.Print, &l.Rights.Copy, &l.Rights.Start, &l.Rights.End, &l.ContentID)
 		} else {
+			err = rows.Err()
 			rows.Close()
-			err = ErrNotFound
+			if err == nil {
+				err = ErrNotFound
+			}
 		}
 		return l, err
 	}
@@ -70,7 +82,7 @@ func (s *sqlStore) ListByContentID(contentID string, pageSize int, pageNum int) 
 
 	var rows *sql.Rows
 	var err error
-	driver, _ := config.GetDatabase(config.Config.LcpServer.Database)
+	driver := s.db.Driver(config.Config.LcpServer.Database)
 	if driver == "mssql" {
 		rows, err = s.dbListByContentID.Query(contentID, pageNum*pageSize, pageSize)
 	} else {
@@ -88,8 +100,11 @@ func (s *sqlStore) ListByContentID(contentID string, pageSize int, pageNum int) 
 			err = rows.Scan(&l.ID, &l.User.ID, &l.Provider, &l.Issued, &l.Updated,
 				&l.Rights.Print, &l.Rights.Copy, &l.Rights.Start, &l.Rights.End, &l.ContentID)
 		} else {
+			err = rows.Err()
 			rows.Close()
-			err = ErrNotFound
+			if err == nil {
+				err = ErrNotFound
+			}
 		}
 		return l, err
 	}
@@ -97,6 +112,9 @@ func (s *sqlStore) ListByContentID(contentID string, pageSize int, pageNum int) 
 
 // UpdateRights
 func (s *sqlStore) UpdateRights(l License) error {
+	if s.db.Postgres {
+		return s.Update(l)
+	}
 
 	result, err := s.db.Exec("UPDATE license SET rights_print=?, rights_copy=?, rights_start=?, rights_end=?, updated=? WHERE id=?",
 		l.Rights.Print, l.Rights.Copy, l.Rights.Start, l.Rights.End, time.Now().UTC().Truncate(time.Second), l.ID)
@@ -111,6 +129,10 @@ func (s *sqlStore) UpdateRights(l License) error {
 
 // Add creates a new record in the license table
 func (s *sqlStore) Add(l License) error {
+	if s.db.Postgres {
+		_, err := Issue(s, l, "")
+		return err
+	}
 
 	_, err := s.db.Exec(`INSERT INTO license (id, user_id, provider, issued, updated,
 	rights_print, rights_copy, rights_start, rights_end, content_fk) 
@@ -123,6 +145,16 @@ func (s *sqlStore) Add(l License) error {
 
 // Update updates a record in the license table
 func (s *sqlStore) Update(l License) error {
+	if s.db.Postgres {
+		res, err := s.db.Exec(`UPDATE license SET updated=now(),revision=revision+1,rights_print=?,rights_copy=?,rights_start=?,rights_end=? WHERE id=? AND revision=? AND content_fk=? AND user_id=? AND provider=?`, l.Rights.Print, l.Rights.Copy, l.Rights.Start, l.Rights.End, l.ID, l.Revision, l.ContentID, l.User.ID, l.Provider)
+		if err != nil {
+			return database.ErrUnavailable
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return database.ErrConflict
+		}
+		return nil
+	}
 
 	_, err := s.db.Exec(`UPDATE license SET user_id=?,provider=?,updated=?,
 				rights_print=?,	rights_copy=?,	rights_start=?,	rights_end=?, content_fk =?
@@ -151,8 +183,11 @@ func (s *sqlStore) Get(id string) (License, error) {
 	row := s.dbGetByID.QueryRow(id)
 	var l License
 	l.Rights = new(UserRights)
-	err := row.Scan(&l.ID, &l.User.ID, &l.Provider, &l.Issued, &l.Updated,
-		&l.Rights.Print, &l.Rights.Copy, &l.Rights.Start, &l.Rights.End, &l.ContentID)
+	dest := []interface{}{&l.ID, &l.User.ID, &l.Provider, &l.Issued, &l.Updated, &l.Rights.Print, &l.Rights.Copy, &l.Rights.Start, &l.Rights.End, &l.ContentID}
+	if s.db.Postgres {
+		dest = append(dest, &l.Revision)
+	}
+	err := row.Scan(dest...)
 	if err == sql.ErrNoRows {
 		err = ErrNotFound
 	}
@@ -160,9 +195,10 @@ func (s *sqlStore) Get(id string) (License, error) {
 }
 
 // Open
-func Open(db *sql.DB) (store Store, err error) {
+func Open(raw *sql.DB) (store Store, err error) {
+	db := database.Wrap(raw)
 
-	driver, _ := config.GetDatabase(config.Config.LcpServer.Database)
+	driver := db.Driver(config.Config.LcpServer.Database)
 
 	// if sqlite, create the license table if it does not exist
 	if driver == "sqlite3" {
@@ -179,7 +215,7 @@ func Open(db *sql.DB) (store Store, err error) {
 	FROM license ORDER BY issued desc OFFSET ? ROWS FETCH NEXT ? ROWS ONLY`)
 	} else {
 		dbList, err = db.Prepare(`SELECT id, user_id, provider, issued, updated, rights_print, rights_copy, rights_start, rights_end, content_fk
-	FROM license ORDER BY issued desc LIMIT ? OFFSET ?`)
+	FROM license ORDER BY issued desc, id LIMIT ? OFFSET ?`)
 	}
 	if err != nil {
 		log.Println("Error preparing dbList")
@@ -194,7 +230,7 @@ func Open(db *sql.DB) (store Store, err error) {
 	} else {
 		dbListByContentID, err = db.Prepare(`SELECT id, user_id, provider, issued, updated, 
 		rights_print, rights_copy, rights_start, rights_end, content_fk
-		FROM license WHERE content_fk = ?  ORDER BY issued desc LIMIT ? OFFSET ?`)
+		FROM license WHERE content_fk = ?  ORDER BY issued desc, id LIMIT ? OFFSET ?`)
 
 	}
 	if err != nil {
@@ -203,9 +239,11 @@ func Open(db *sql.DB) (store Store, err error) {
 	}
 
 	var dbGetByID *sql.Stmt
-	dbGetByID, err = db.Prepare(`SELECT id, user_id, provider, issued, updated, rights_print, rights_copy,
-	rights_start, rights_end, content_fk 
-	FROM license WHERE id = ?`)
+	fields := "id,user_id,provider,issued,updated,rights_print,rights_copy,rights_start,rights_end,content_fk"
+	if db.Postgres {
+		fields += ",revision"
+	}
+	dbGetByID, err = db.Prepare("SELECT " + fields + " FROM license WHERE id = ?")
 	if err != nil {
 		log.Println("Error preparing dbGetByID")
 		return

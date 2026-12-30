@@ -23,6 +23,7 @@ import (
 	"github.com/readium/readium-lcp-server/config"
 	"github.com/readium/readium-lcp-server/epub"
 	"github.com/readium/readium-lcp-server/index"
+	"github.com/readium/readium-lcp-server/internal/database"
 	"github.com/readium/readium-lcp-server/license"
 	"github.com/readium/readium-lcp-server/logging"
 	"github.com/readium/readium-lcp-server/problem"
@@ -361,24 +362,7 @@ func GenerateLicense(w http.ResponseWriter, r *http.Request, s Server) {
 		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusBadRequest)
 		return
 	}
-	// init the license with an id and issue date
-	license.Initialize(contentID, &lic)
-
-	// normalize the start and end date, UTC, no milliseconds
-	setRights(&lic)
-
-	// build the license
-	err = buildLicense(&lic, s, false)
-	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
-		return
-	}
-
-	// store the license in the db
-	err = s.Licenses().Add(lic)
-	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
-		//problem.Error(w, r, problem.Problem{Detail: err.Error(), Instance: contentID}, http.StatusInternalServerError)
+	if !issue(w, r, s, contentID, &lic) {
 		return
 	}
 
@@ -397,7 +381,9 @@ func GenerateLicense(w http.ResponseWriter, r *http.Request, s Server) {
 
 	// notify the lsd server of the creation of the license.
 	// this is an asynchronous call.
-	go notifyLsdServer(lic, s)
+	if !license.PostgreSQL(s.Licenses()) {
+		go notifyLsdServer(lic, s)
+	}
 }
 
 // GetLicensedPublication returns a licensed publication
@@ -494,26 +480,14 @@ func GenerateLicensedPublication(w http.ResponseWriter, r *http.Request, s Serve
 		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusBadRequest)
 		return
 	}
-	// init the license with an id and issue date
-	license.Initialize(contentID, &lic)
-	// normalize the start and end date, UTC, no milliseconds
-	setRights(&lic)
-
-	// build the license
-	err = buildLicense(&lic, s, false)
-	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
-		return
-	}
-	// store the license in the db
-	err = s.Licenses().Add(lic)
-	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error(), Instance: contentID}, http.StatusInternalServerError)
+	if !issue(w, r, s, contentID, &lic) {
 		return
 	}
 
 	// notify the lsd server of the creation of the license
-	go notifyLsdServer(lic, s)
+	if !license.PostgreSQL(s.Licenses()) {
+		go notifyLsdServer(lic, s)
+	}
 
 	// build a licenced publication
 	buf, err := buildLicensedPublication(&lic, s)
@@ -580,6 +554,25 @@ func UpdateLicense(w http.ResponseWriter, r *http.Request, s Server) {
 		problem.Error(w, r, problem.Problem{Detail: e.Error()}, http.StatusBadRequest)
 		return
 	}
+	if licIn.Rights == nil {
+		http.Error(w, "Missing rights", http.StatusBadRequest)
+		return
+	}
+	if license.PostgreSQL(s.Licenses()) {
+		key := r.Header.Get("Idempotency-Key")
+		if key == "" {
+			http.Error(w, "Idempotency-Key required for rights changes", http.StatusBadRequest)
+			return
+		}
+		if len(key) > 128 || licIn.Rights.End == nil || licIn.Rights.Start != nil || licIn.Rights.Copy != nil || licIn.Rights.Print != nil || licIn.User.ID != "" || licIn.Provider != "" {
+			http.Error(w, "Expected only a rights end", http.StatusBadRequest)
+			return
+		}
+		if e := license.PatchEnd(s.Licenses(), licenseID, key, *licIn.Rights.End); e != nil {
+			operationError(w, e)
+		}
+		return
+	}
 	// update licOut using information found in licIn
 	if licIn.User.ID != "" {
 		log.Println("new user id: ", licIn.User.ID)
@@ -612,7 +605,7 @@ func UpdateLicense(w http.ResponseWriter, r *http.Request, s Server) {
 	// update the license in the database
 	err = s.Licenses().Update(licOut)
 	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+		operationError(w, err)
 		return
 	}
 }
@@ -658,7 +651,15 @@ func ListLicenses(w http.ResponseWriter, r *http.Request, s Server) {
 	logging.Print("List Licenses (page " + strconv.Itoa(int(page)) + ", count " + strconv.Itoa(int(perPage)) + ")")
 
 	fn := s.Licenses().ListAll(int(perPage), int(page))
-	for it, err := fn(); err == nil; it, err = fn() {
+	for {
+		it, err := fn()
+		if err == license.ErrNotFound {
+			break
+		}
+		if err != nil {
+			http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		licenses = append(licenses, it)
 	}
 	if len(licenses) > 0 {
@@ -733,7 +734,15 @@ func ListLicensesForContent(w http.ResponseWriter, r *http.Request, s Server) {
 	logging.Print("List Licenses for publication " + contentID + " (page " + strconv.Itoa(int(page)) + ", count " + strconv.Itoa(int(perPage)) + ")")
 
 	fn := s.Licenses().ListByContentID(contentID, int(perPage), int(page))
-	for it, err := fn(); err == nil; it, err = fn() {
+	for {
+		it, err := fn()
+		if err == license.ErrNotFound {
+			break
+		}
+		if err != nil {
+			http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		licenses = append(licenses, it)
 	}
 	if len(licenses) > 0 {
@@ -776,39 +785,85 @@ func DecodeJSONLicense(r *http.Request, lic *license.License) error {
 	return err
 }
 
-// notifyLsdServer informs the License Status Server of the creation of a new license
-// and saves the result of the http request in the DB (using *Store)
+func operationError(w http.ResponseWriter, err error) {
+	if err == database.ErrConflict {
+		http.Error(w, "Conflicting operation", http.StatusConflict)
+		return
+	}
+	http.Error(w, "License operation unavailable", http.StatusServiceUnavailable)
+}
+
+func issue(w http.ResponseWriter, r *http.Request, s Server, contentID string, l *license.License) bool {
+	key := r.Header.Get("Idempotency-Key")
+	if len(key) > 128 {
+		http.Error(w, "Invalid request key", http.StatusBadRequest)
+		return false
+	}
+	license.Initialize(contentID, l)
+	setRights(l)
+	input := *l
+	if err := buildLicense(l, s, false); err != nil {
+		operationError(w, err)
+		return false
+	}
+	if !license.PostgreSQL(s.Licenses()) {
+		if err := s.Licenses().Add(*l); err != nil {
+			operationError(w, err)
+			return false
+		}
+		return true
+	}
+	saved, err := license.Issue(s.Licenses(), input, key)
+	if err != nil {
+		operationError(w, err)
+		return false
+	}
+	if saved.ID != l.ID {
+		copyInputToLicense(&input, &saved)
+		if err = buildLicense(&saved, s, true); err != nil {
+			operationError(w, err)
+			return false
+		}
+		*l = saved
+	}
+	return true
+}
+
 func notifyLsdServer(l license.License, s Server) {
-
 	if config.Config.LsdServer.PublicBaseUrl != "" {
-		var lsdClient = &http.Client{
-			Timeout: time.Second * 10,
-		}
-		pr, pw := io.Pipe()
-		defer pr.Close()
-		go func() {
-			_ = json.NewEncoder(pw).Encode(l)
-			pw.Close() // signal end writing
-		}()
-		req, err := http.NewRequest("PUT", config.Config.LsdServer.PublicBaseUrl+"/licenses", pr)
-		if err != nil {
-			return
-		}
-		// set credentials on lsd request
-		notifyAuth := config.Config.LsdNotifyAuth
-		if notifyAuth.Username != "" {
-			req.SetBasicAuth(notifyAuth.Username, notifyAuth.Password)
-		}
+		_ = s.Licenses().UpdateLsdStatus(l.ID, int32(sendStatus(l)))
+	}
+}
 
-		req.Header.Add("Content-Type", api.ContentType_LCP_JSON)
+func sendStatus(l license.License) int {
+	data, err := json.Marshal(l)
+	if err != nil {
+		return -1
+	}
+	req, err := http.NewRequest("PUT", config.Config.LsdServer.PublicBaseUrl+"/licenses", bytes.NewReader(data))
+	if err != nil {
+		return -1
+	}
+	auth := config.Config.LsdNotifyAuth
+	if auth.Username != "" {
+		req.SetBasicAuth(auth.Username, auth.Password)
+	}
+	req.Header.Set("Content-Type", api.ContentType_LCP_JSON)
+	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	response, err := client.Do(req)
+	if err != nil {
+		return -1
+	}
+	response.Body.Close()
+	return response.StatusCode
+}
 
-		response, err := lsdClient.Do(req)
-		if err != nil {
-			log.Println("Error Notify LsdServer of new License (" + l.ID + "):" + err.Error())
-			_ = s.Licenses().UpdateLsdStatus(l.ID, -1)
-		} else {
-			defer req.Body.Close()
-			_ = s.Licenses().UpdateLsdStatus(l.ID, int32(response.StatusCode))
+// RunNotifications drains the durable queue from either LCP instance.
+func RunNotifications(s license.Store) {
+	for {
+		found, err := license.DeliverOne(s, sendStatus)
+		if !found || err != nil {
+			time.Sleep(time.Second)
 		}
 	}
 }

@@ -6,25 +6,24 @@
 package main
 
 import (
-	"database/sql"
 	"fmt"
+	"github.com/readium/readium-lcp-server/internal/database"
 	"log"
 	"os"
 	"os/signal"
 	"runtime"
 	"strconv"
-	"strings"
 	"syscall"
 
 	auth "github.com/abbot/go-http-auth"
 	_ "github.com/go-sql-driver/mysql"
-	_ "github.com/lib/pq"
 	_ "github.com/mattn/go-sqlite3"
 	_ "github.com/microsoft/go-mssqldb"
 
 	"github.com/readium/readium-lcp-server/config"
 	licensestatuses "github.com/readium/readium-lcp-server/license_statuses"
 	"github.com/readium/readium-lcp-server/logging"
+	apilsd "github.com/readium/readium-lcp-server/lsdserver/api"
 	lsdserver "github.com/readium/readium-lcp-server/lsdserver/server"
 	"github.com/readium/readium-lcp-server/transactions"
 )
@@ -48,19 +47,11 @@ func main() {
 		panic(err)
 	}
 
-	driver, cnxn := config.GetDatabase(config.Config.LsdServer.Database)
-	log.Println("Database driver " + driver)
-
-	db, err := sql.Open(driver, cnxn)
+	db, err := database.Open("lsd", config.Config.LsdServer.Database)
 	if err != nil {
-		panic(err)
+		log.Fatal(err)
 	}
-	if driver == "sqlite3" && !strings.Contains(cnxn, "_journal") {
-		_, err = db.Exec("PRAGMA journal_mode = WAL")
-		if err != nil {
-			panic(err)
-		}
-	}
+	defer db.Close()
 
 	hist, err := licensestatuses.Open(db)
 	if err != nil {
@@ -97,6 +88,12 @@ func main() {
 	HandleSignals()
 
 	parsedPort := strconv.Itoa(config.Config.LsdServer.Port)
+	if !readonly && licensestatuses.PostgreSQL(hist) {
+		if config.Config.LcpServer.PublicBaseUrl == "" {
+			log.Fatal("LCP update URL required")
+		}
+		go apilsd.RecoverChanges(hist)
+	}
 	s := lsdserver.New(":"+parsedPort, readonly, goofyMode, &hist, &trns, authenticator)
 	if readonly {
 		log.Println("License status server running in readonly mode on port " + parsedPort)
@@ -112,7 +109,7 @@ func main() {
 }
 
 func HandleSignals() {
-	sigChan := make(chan os.Signal)
+	sigChan := make(chan os.Signal, 1)
 	go func() {
 		stacktrace := make([]byte, 1<<20)
 		for sig := range sigChan {

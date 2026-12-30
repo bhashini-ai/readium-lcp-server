@@ -1,6 +1,10 @@
 Readium LCP Server
 ==================
 
+**Bhashini deployment:** Start with [PostgreSQL for LCP and LSD](dbmodel/postgres/README.md).
+This fork requires a provisioned PostgreSQL database for each production server.
+The upstream examples below describe the wider Readium project; they are not a deployment runbook.
+
 Documentation
 ============
 As a retailer, public library or specialized e-distributor, you are distributing EPUB or PDF ebooks, audiobooks packaged using the LPF or RPF (.audiobook) formats, or comics packaged using the RPF (.divina) format. You want them protected by the Readium LCP DRM. Your CMS (Content Management system) already handles publications, users, purchases or loans, your technical team is able to integrate this CMS with a License server by creating a new http endpoint in the CMS and requesting the License Server via its REST interface, and this team is also able to compile and deploy a Go open-source codebase. If you are in this situation, this open-source codebase is made for you. 
@@ -32,13 +36,10 @@ You must put in place:
 
 4/ a large storage volume for encrypted publications. It can be either a file system accessible from the Web via HTTP URLs, or an S3 bucket. Note that publications are encrypted once: every license generated for such publication is pointing at the same encrypted file. Because these publications are stronlgy encrypted and the decryption key is secured in your SQL database, public access to these files is not problematic.   
 
-The servers require the setup of an SQL Database. 
-
-- SQLite is sufficient for most needs. If the "database" property of each server defines a sqlite3 driver, the db setup is dynamically achieved when the server runs for the first time. SQLite database creation scripts are also provided in the "dbmodel" folder in case they are useful. 
-- MySQL database creation scripts are provided in the "dbmodel" folder. These scripts must be applied before launching the servers for the first time. 
-- MS SQL Server database creation scripts are provided as well in the "dbmodel" folder. These scripts must be applied before launching the servers for the first time. 
-
-A PostgresQL integration has been provided by a user of the LCP Server as a branch of the codebase, but is not fully integrated in the up-to-date codebase. Contact EDRLab if you want to sponsor its full integration. 
+Use separate PostgreSQL databases for LCP and LSD on the same HA cluster.
+The server processes do not create production tables or silently start SQLite.
+For isolated development only, set `READIUM_DEVELOPMENT=true` and explicitly configure
+a local SQLite URI. The other database scripts are upstream reference material.
 
 Encryption Profiles
 ===================

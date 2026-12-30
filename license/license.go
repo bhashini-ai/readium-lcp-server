@@ -81,6 +81,7 @@ type UserRights struct {
 var DefaultLinks map[string]string
 
 type License struct {
+	Revision   int64           `json:"-"`
 	Provider   string          `json:"provider"`
 	ID         string          `json:"id"`
 	Issued     time.Time       `json:"issued"`

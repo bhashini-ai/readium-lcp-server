@@ -33,6 +33,7 @@ type PotentialRights struct {
 
 // LicenseStatus represents a license status
 type LicenseStatus struct {
+	Revision          int64                `json:"-"`
 	ID                int                  `json:"-"`
 	LicenseRef        string               `json:"id"`
 	Status            string               `json:"status"`

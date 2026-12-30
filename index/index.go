@@ -5,8 +5,10 @@
 package index
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
+	"github.com/readium/readium-lcp-server/internal/database"
 	"log"
 
 	"github.com/readium/readium-lcp-server/config"
@@ -35,7 +37,7 @@ type Content struct {
 }
 
 type dbIndex struct {
-	db        *sql.DB
+	db        database.DB
 	dbGetByID *sql.Stmt
 	dbList    *sql.Stmt
 }
@@ -45,14 +47,33 @@ func (i dbIndex) Get(id string) (Content, error) {
 	row := i.dbGetByID.QueryRow(id)
 	var c Content
 	err := row.Scan(&c.ID, &c.EncryptionKey, &c.Location, &c.Length, &c.Sha256, &c.Type)
-	if err != nil {
+	if err == sql.ErrNoRows {
 		err = ErrNotFound
 	}
 	return c, err
 }
 
 // Add inserts a record
+func PostgreSQL(idx Index) bool { i, ok := idx.(dbIndex); return ok && i.db.Postgres }
+
 func (i dbIndex) Add(c Content) error {
+	if i.db.Postgres {
+		res, err := i.db.Exec("INSERT INTO content(id,encryption_key,location,length,sha256,type) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING", c.ID, c.EncryptionKey, c.Location, c.Length, c.Sha256, c.Type)
+		if err != nil {
+			return database.ErrUnavailable
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			return nil
+		}
+		old, err := i.Get(c.ID)
+		if err != nil {
+			return database.ErrUnavailable
+		}
+		if !bytes.Equal(c.EncryptionKey, old.EncryptionKey) || c.Location != old.Location || c.Length != old.Length || c.Sha256 != old.Sha256 || c.Type != old.Type {
+			return database.ErrConflict
+		}
+		return nil
+	}
 	_, err := i.db.Exec("INSERT INTO content (id,encryption_key,location,length,sha256,type) VALUES (?, ?, ?, ?, ?, ?)",
 		c.ID, c.EncryptionKey, c.Location, c.Length, c.Sha256, c.Type)
 	return err
@@ -60,6 +81,9 @@ func (i dbIndex) Add(c Content) error {
 
 // Update updates a record
 func (i dbIndex) Update(c Content) error {
+	if i.db.Postgres {
+		return i.Add(c)
+	}
 	_, err := i.db.Exec("UPDATE content SET encryption_key=? , location=?, length=?, sha256=?, type=? WHERE id=?",
 		c.EncryptionKey, c.Location, c.Length, c.Sha256, c.Type, c.ID)
 	return err
@@ -83,16 +107,20 @@ func (i dbIndex) List() func() (Content, error) {
 		if rows.Next() {
 			err = rows.Scan(&c.ID, &c.EncryptionKey, &c.Location, &c.Length, &c.Sha256, &c.Type)
 		} else {
+			err = rows.Err()
 			rows.Close()
-			err = ErrNotFound
+			if err == nil {
+				err = ErrNotFound
+			}
 		}
 		return c, err
 	}
 }
 
 // Open opens an SQL database and prepare db statements
-func Open(db *sql.DB) (i Index, err error) {
-	driver, _ := config.GetDatabase(config.Config.LcpServer.Database)
+func Open(raw *sql.DB) (i Index, err error) {
+	db := database.Wrap(raw)
+	driver := db.Driver(config.Config.LcpServer.Database)
 
 	// if sqlite, create the content table in the lcp db if it does not exist
 	if driver == "sqlite3" {

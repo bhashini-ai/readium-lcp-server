@@ -7,10 +7,10 @@ package apilsd
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
-	"io"
+	"github.com/readium/readium-lcp-server/internal/database"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -52,6 +52,10 @@ func CreateLicenseStatusDocument(w http.ResponseWriter, r *http.Request, s Serve
 	makeLicenseStatus(lic, &ls)
 
 	err = s.LicenseStatuses().Add(ls)
+	if err == database.ErrConflict {
+		http.Error(w, "Conflicting license notification", http.StatusConflict)
+		return
+	}
 	if err != nil {
 		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
 		return
@@ -73,7 +77,7 @@ func GetLicenseStatusDocument(w http.ResponseWriter, r *http.Request, s Server) 
 
 	licenseStatus, err := s.LicenseStatuses().GetByLicenseID(licenseID)
 	if err != nil {
-		if licenseStatus == nil {
+		if err == licensestatuses.ErrNotFound {
 			problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusNotFound)
 			return
 		}
@@ -155,7 +159,7 @@ func RegisterDevice(w http.ResponseWriter, r *http.Request, s Server) {
 	// check the existence of the license in the lsd server
 	licenseStatus, err := s.LicenseStatuses().GetByLicenseID(licenseID)
 	if err != nil {
-		if licenseStatus == nil {
+		if err == licensestatuses.ErrNotFound {
 			problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusNotFound)
 			return
 		}
@@ -179,47 +183,55 @@ func RegisterDevice(w http.ResponseWriter, r *http.Request, s Server) {
 		return
 	}
 
-	// check if the device has already been registered for this license
-	deviceStatus, err := s.Transactions().CheckDeviceStatus(licenseStatus.ID, deviceID)
-	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
-		return
-	}
-	if deviceStatus != "" { // this is not considered a server side error, even if the spec states that devices must not do it.
-		logging.Print("The Device has already been registered")
-		// a status document will be sent back to the caller
-
-	} else {
-
-		// create a registered event
+	if licensestatuses.PostgreSQL(s.LicenseStatuses()) {
 		event := makeEvent(status.STATUS_ACTIVE, deviceName, deviceID, licenseStatus.ID)
-		err = s.Transactions().Add(*event, status.STATUS_ACTIVE_INT)
+		if err = licensestatuses.Register(s.LicenseStatuses(), licenseStatus, *event); err != nil {
+			changeError(w, err)
+			return
+		}
+	} else {
+		// check if the device has already been registered for this license
+		deviceStatus, err := s.Transactions().CheckDeviceStatus(licenseStatus.ID, deviceID)
 		if err != nil {
 			problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
 			return
 		}
+		if deviceStatus != "" { // this is not considered a server side error, even if the spec states that devices must not do it.
+			logging.Print("The Device has already been registered")
+			// a status document will be sent back to the caller
 
-		// the license has been updated, the corresponding field is set
-		licenseStatus.Updated.Status = &event.Timestamp
+		} else {
 
-		// license status set to active if it was ready
-		if licenseStatus.Status == status.STATUS_READY {
-			licenseStatus.Status = status.STATUS_ACTIVE
-		}
-		// one more device attached to this license
-		*licenseStatus.DeviceCount++
+			// create a registered event
+			event := makeEvent(status.STATUS_ACTIVE, deviceName, deviceID, licenseStatus.ID)
+			err = s.Transactions().Add(*event, status.STATUS_ACTIVE_INT)
+			if err != nil {
+				problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+				return
+			}
 
-		// update the license status in db
-		err = s.LicenseStatuses().Update(*licenseStatus)
-		if err != nil {
-			problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
-			return
-		}
-		// add a log
-		logging.Print("The new Device Count is " + strconv.Itoa(*licenseStatus.DeviceCount))
+			// the license has been updated, the corresponding field is set
+			licenseStatus.Updated.Status = &event.Timestamp
 
-	} // the device has just been registered for this license
+			// license status set to active if it was ready
+			if licenseStatus.Status == status.STATUS_READY {
+				licenseStatus.Status = status.STATUS_ACTIVE
+			}
+			// one more device attached to this license
+			*licenseStatus.DeviceCount++
 
+			// update the license status in db
+			err = s.LicenseStatuses().Update(*licenseStatus)
+			if err != nil {
+				problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+				return
+			}
+			// add a log
+			logging.Print("The new Device Count is " + strconv.Itoa(*licenseStatus.DeviceCount))
+
+		} // the device has just been registered for this license
+
+	}
 	// the device has been registered for the license (now *or before*)
 	// fill the updated license status
 	err = fillLicenseStatus(licenseStatus, r, s)
@@ -249,7 +261,7 @@ func LendingReturn(w http.ResponseWriter, r *http.Request, s Server) {
 
 	licenseStatus, err := s.LicenseStatuses().GetByLicenseID(licenseID)
 	if err != nil {
-		if licenseStatus == nil {
+		if err == licensestatuses.ErrNotFound {
 			problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusNotFound)
 			return
 		}
@@ -293,35 +305,7 @@ func LendingReturn(w http.ResponseWriter, r *http.Request, s Server) {
 
 	// create a return event
 	event := makeEvent(status.STATUS_RETURNED, deviceName, deviceID, licenseStatus.ID)
-	err = s.Transactions().Add(*event, status.STATUS_RETURNED_INT)
-	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
-		return
-	}
-
-	// update a license via a call to the lcp Server
-	// the event date is sent to the lcp server, covers the case where the lsd server clock is badly sync'd with the lcp server clock
-	httpStatusCode, errorr := updateLicense(event.Timestamp, licenseID)
-	if errorr != nil {
-		problem.Error(w, r, problem.Problem{Detail: errorr.Error()}, http.StatusInternalServerError)
-		return
-	}
-	if httpStatusCode != http.StatusOK && httpStatusCode != http.StatusPartialContent { // 200, 206
-		errorr = errors.New("LCP license PATCH returned HTTP error code " + strconv.Itoa(httpStatusCode))
-
-		problem.Error(w, r, problem.Problem{Type: problem.RETURN_BAD_REQUEST, Detail: errorr.Error()}, httpStatusCode)
-		return
-	}
-	licenseStatus.CurrentEndLicense = &event.Timestamp
-
-	// update the license status
-	licenseStatus.Updated.Status = &event.Timestamp
-	// update the license updated timestamp with the event date
-	licenseStatus.Updated.License = &event.Timestamp
-
-	err = s.LicenseStatuses().Update(*licenseStatus)
-	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+	if !applyChange(w, r, s, licenseStatus, *event, status.STATUS_RETURNED_INT, event.Timestamp) {
 		return
 	}
 
@@ -374,7 +358,7 @@ func LendingRenewal(w http.ResponseWriter, r *http.Request, s Server) {
 	// get the license status
 	licenseStatus, err := s.LicenseStatuses().GetByLicenseID(licenseID)
 	if err != nil {
-		if licenseStatus == nil {
+		if err == licensestatuses.ErrNotFound {
 			problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusNotFound)
 			return
 		}
@@ -404,6 +388,10 @@ func LendingRenewal(w http.ResponseWriter, r *http.Request, s Server) {
 	// check if the 'end' request parameter is empty
 	timeEndString := r.FormValue("end")
 	if timeEndString == "" {
+		if licensestatuses.PostgreSQL(s.LicenseStatuses()) && r.Header.Get("Idempotency-Key") == "" {
+			http.Error(w, "Provide a specific end or an Idempotency-Key", http.StatusBadRequest)
+			return
+		}
 		// get the config  parameter renew_days
 		renewDays := config.Config.LicenseStatus.RenewDays
 		if renewDays == 0 {
@@ -416,6 +404,13 @@ func LendingRenewal(w http.ResponseWriter, r *http.Request, s Server) {
 
 		// compute the suggested end date from the current end date
 		suggestedEnd = currentEnd.Add(time.Duration(suggestedDuration))
+		if licensestatuses.PostgreSQL(s.LicenseStatuses()) {
+			suggestedEnd, err = licensestatuses.RenewalEnd(s.LicenseStatuses(), licenseStatus, "key:"+r.Header.Get("Idempotency-Key"), suggestedEnd)
+			if err != nil {
+				changeError(w, err)
+				return
+			}
+		}
 		//log.Print("Default extension request until ", suggestedEnd.UTC().Format(time.RFC3339))
 
 		// if the 'end' request parameter is set
@@ -431,6 +426,10 @@ func LendingRenewal(w http.ResponseWriter, r *http.Request, s Server) {
 
 	// check the suggested end date vs the upper end date (which is already set in our implementation)
 	//log.Print("Potential rights end = ", licenseStatus.PotentialRights.End.UTC().Format(time.RFC3339))
+	if licenseStatus.PotentialRights == nil || licenseStatus.PotentialRights.End == nil {
+		http.Error(w, "No renewal permitted", http.StatusForbidden)
+		return
+	}
 	if suggestedEnd.After(*licenseStatus.PotentialRights.End) {
 		msg := "Attempt to renew with a date greater than potential rights end = " + licenseStatus.PotentialRights.End.UTC().Format(time.RFC3339)
 		problem.Error(w, r, problem.Problem{Type: problem.RENEW_REJECT, Detail: msg}, http.StatusForbidden)
@@ -448,34 +447,8 @@ func LendingRenewal(w http.ResponseWriter, r *http.Request, s Server) {
 
 	// create a renew event
 	event := makeEvent(status.EVENT_RENEWED, deviceName, deviceID, licenseStatus.ID)
-	err = s.Transactions().Add(*event, status.EVENT_RENEWED_INT)
-	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
-		return
-	}
-
-	// update a license via a call to the lcp Server
-	httpStatusCode, errorr := updateLicense(suggestedEnd, licenseID)
-	if errorr != nil {
-		problem.Error(w, r, problem.Problem{Detail: errorr.Error()}, http.StatusInternalServerError)
-		return
-	}
-	if httpStatusCode != http.StatusOK && httpStatusCode != http.StatusPartialContent { // 200, 206
-		errorr = errors.New("LCP license PATCH returned HTTP error code " + strconv.Itoa(httpStatusCode))
-
-		problem.Error(w, r, problem.Problem{Type: problem.REGISTRATION_BAD_REQUEST, Detail: errorr.Error()}, httpStatusCode)
-		return
-	}
-	// update the license status fields
 	licenseStatus.Status = status.STATUS_ACTIVE
-	licenseStatus.CurrentEndLicense = &suggestedEnd
-	licenseStatus.Updated.Status = &event.Timestamp
-	licenseStatus.Updated.License = &event.Timestamp
-
-	// update the license status in db
-	err = s.LicenseStatuses().Update(*licenseStatus)
-	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+	if !applyChange(w, r, s, licenseStatus, *event, status.EVENT_RENEWED_INT, suggestedEnd) {
 		return
 	}
 
@@ -545,7 +518,15 @@ func FilterLicenseStatuses(w http.ResponseWriter, r *http.Request, s Server) {
 	licenseStatuses := make([]licensestatuses.LicenseStatus, 0)
 
 	fn := s.LicenseStatuses().List(devicesLimit, perPage, page*perPage)
-	for it, err := fn(); err == nil; it, err = fn() {
+	for {
+		it, err := fn()
+		if err == licensestatuses.ErrNotFound {
+			break
+		}
+		if err != nil {
+			http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		licenseStatuses = append(licenseStatuses, it)
 	}
 
@@ -587,7 +568,7 @@ func ListRegisteredDevices(w http.ResponseWriter, r *http.Request, s Server) {
 
 	licenseStatus, err := s.LicenseStatuses().GetByLicenseID(licenseID)
 	if err != nil {
-		if licenseStatus == nil {
+		if err == licensestatuses.ErrNotFound {
 			problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusNotFound)
 			return
 		}
@@ -599,7 +580,15 @@ func ListRegisteredDevices(w http.ResponseWriter, r *http.Request, s Server) {
 	registeredDevicesList := transactions.RegisteredDevicesList{Devices: make([]transactions.Device, 0), ID: licenseStatus.LicenseRef}
 
 	fn := s.Transactions().ListRegisteredDevices(licenseStatus.ID)
-	for it, err := fn(); err == nil; it, err = fn() {
+	for {
+		it, err := fn()
+		if err == transactions.ErrNotFound {
+			break
+		}
+		if err != nil {
+			http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		registeredDevicesList.Devices = append(registeredDevicesList.Devices, it)
 	}
 
@@ -628,7 +617,7 @@ func LendingCancellation(w http.ResponseWriter, r *http.Request, s Server) {
 	licenseStatus, err := s.LicenseStatuses().GetByLicenseID(licenseID)
 	if err != nil {
 		// erroneous license id
-		if licenseStatus == nil {
+		if err == licensestatuses.ErrNotFound {
 			problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusNotFound)
 			return
 		}
@@ -668,20 +657,6 @@ func LendingCancellation(w http.ResponseWriter, r *http.Request, s Server) {
 		newStatus.Status = status.STATUS_CANCELLED
 	}
 
-	// the new expiration time is now
-	currentTime := time.Now().UTC().Truncate(time.Second)
-
-	// update the license with the new expiration time, via a call to the lcp Server
-	httpStatusCode, erru := updateLicense(currentTime, licenseID)
-	if erru != nil {
-		problem.Error(w, r, problem.Problem{Detail: erru.Error()}, http.StatusInternalServerError)
-		return
-	}
-	if httpStatusCode != http.StatusOK && httpStatusCode != http.StatusPartialContent { // 200, 206
-		err = errors.New("License update notif to lcp server failed with http code " + strconv.Itoa(httpStatusCode))
-		problem.Error(w, r, problem.Problem{Type: problem.SERVER_INTERNAL_ERROR, Detail: err.Error()}, httpStatusCode)
-		return
-	}
 	// create a cancel or revoke event
 	var st string
 	var ty int
@@ -696,23 +671,8 @@ func LendingCancellation(w http.ResponseWriter, r *http.Request, s Server) {
 	deviceName := "system"
 	deviceID := "system"
 	event := makeEvent(st, deviceName, deviceID, licenseStatus.ID)
-	err = s.Transactions().Add(*event, ty)
-	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
-		return
-	}
-	// update the license status properties with the new status & expiration item (now)
 	licenseStatus.Status = newStatus.Status
-	licenseStatus.CurrentEndLicense = &currentTime
-	licenseStatus.Updated.Status = &currentTime
-	licenseStatus.Updated.License = &currentTime
-
-	// update the license status in db
-	err = s.LicenseStatuses().Update(*licenseStatus)
-	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
-		return
-	}
+	applyChange(w, r, s, licenseStatus, *event, ty, event.Timestamp)
 }
 
 // makeLicenseStatus sets fields of license status according to the config file
@@ -888,54 +848,84 @@ func decodeJsonLicenseStatus(r *http.Request, ls *licensestatuses.LicenseStatus)
 
 // updateLicense updates a license by calling the License Server
 // called from return, renew and cancel/revoke actions
-func updateLicense(timeEnd time.Time, licenseID string) (int, error) {
-	// get the lcp server url
-	lcpBaseURL := config.Config.LcpServer.PublicBaseUrl
-	if len(lcpBaseURL) <= 0 {
-		return 0, errors.New("undefined Config.LcpServer.PublicBaseUrl")
+func changeError(w http.ResponseWriter, err error) {
+	if err == database.ErrConflict {
+		http.Error(w, "Conflicting change; refresh license status", http.StatusConflict)
+		return
 	}
-	// create a minimum license object, limited to the license id plus rights
-	// FIXME: remove the id (here and in the lcpserver license.go)
-	minLicense := license.License{ID: licenseID, Rights: new(license.UserRights)}
-	// set the new end date
-	minLicense.Rights.End = &timeEnd
+	http.Error(w, "License update unavailable", http.StatusServiceUnavailable)
+}
 
-	var lcpClient = &http.Client{
-		Timeout: time.Second * 10,
-	}
-	// FIXME: this Pipe thing should be replaced by a json.Marshal
-	pr, pw := io.Pipe()
-	go func() {
-		_ = json.NewEncoder(pw).Encode(minLicense)
-		pw.Close()
-	}()
-	// prepare the request
-	lcpURL := lcpBaseURL + "/licenses/" + licenseID
-	// message to the console
-	//log.Println("PATCH " + lcpURL)
-	// send the content to the LCP server
-	req, err := http.NewRequest("PATCH", lcpURL, pr)
-	if err != nil {
-		return 0, err
-	}
-	// set the credentials
-	updateAuth := config.Config.LcpUpdateAuth
-	if updateAuth.Username != "" {
-		req.SetBasicAuth(updateAuth.Username, updateAuth.Password)
-	}
-	// set the content type
-	req.Header.Add("Content-Type", api.ContentType_LCP_JSON)
-	// send the request to the lcp server
-	response, err := lcpClient.Do(req)
-	if err == nil {
-		if response.StatusCode != http.StatusOK {
-			log.Println("Notify Lcp Server of License (" + licenseID + ") = " + strconv.Itoa(response.StatusCode))
+func applyChange(w http.ResponseWriter, r *http.Request, s Server, ls *licensestatuses.LicenseStatus, event transactions.Event, kind int, end time.Time) bool {
+	var err error
+	if licensestatuses.PostgreSQL(s.LicenseStatuses()) {
+		key := r.Header.Get("Idempotency-Key")
+		if len(key) > 128 {
+			http.Error(w, "Invalid request key", http.StatusBadRequest)
+			return false
 		}
-		return response.StatusCode, nil
+		if key != "" {
+			key = "key:" + key
+		}
+		err = licensestatuses.Change(s.LicenseStatuses(), ls, event, kind, end, key, updateLicense)
+	} else {
+		err = updateLicense(end, ls.LicenseRef, "")
+		if err == nil {
+			err = s.Transactions().Add(event, kind)
+		}
+		if err == nil {
+			ls.CurrentEndLicense = &end
+			ls.Updated.Status = &event.Timestamp
+			ls.Updated.License = &event.Timestamp
+			err = s.LicenseStatuses().Update(*ls)
+		}
 	}
+	if err != nil {
+		changeError(w, err)
+		return false
+	}
+	return true
+}
 
-	log.Println("Error Notifying Lcp Server of License update (" + licenseID + "):" + err.Error())
-	return 0, err
+func RecoverChanges(s licensestatuses.LicenseStatuses) {
+	for {
+		found, err := licensestatuses.RecoverOne(s, updateLicense)
+		if !found || err != nil {
+			time.Sleep(time.Second)
+		}
+	}
+}
+
+func updateLicense(timeEnd time.Time, licenseID, operation string) error {
+	if config.Config.LcpServer.PublicBaseUrl == "" || licenseID == "" || licenseID == "." || licenseID == ".." {
+		return database.ErrUnavailable
+	}
+	data, err := json.Marshal(license.License{ID: licenseID, Rights: &license.UserRights{End: &timeEnd}})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequest("PATCH", config.Config.LcpServer.PublicBaseUrl+"/licenses/"+url.PathEscape(licenseID), bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	if operation != "" {
+		req.Header.Set("Idempotency-Key", operation)
+	}
+	auth := config.Config.LcpUpdateAuth
+	if auth.Username != "" {
+		req.SetBasicAuth(auth.Username, auth.Password)
+	}
+	req.Header.Set("Content-Type", api.ContentType_LCP_JSON)
+	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	response, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent {
+		return database.ErrUnavailable
+	}
+	return nil
 }
 
 // fillLicenseStatus fills the 'message' field, the 'links' and 'event' objects in the license status

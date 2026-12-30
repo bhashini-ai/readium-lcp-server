@@ -6,24 +6,23 @@ package main
 
 import (
 	"crypto/tls"
-	"database/sql"
 	"fmt"
+	"github.com/readium/readium-lcp-server/internal/database"
 	"log"
 	"os"
 	"os/signal"
 	"runtime"
 	"strconv"
-	"strings"
 	"syscall"
 
 	auth "github.com/abbot/go-http-auth"
 	_ "github.com/go-sql-driver/mysql"
-	_ "github.com/lib/pq"
 	_ "github.com/mattn/go-sqlite3"
 	_ "github.com/microsoft/go-mssqldb"
 
 	"github.com/readium/readium-lcp-server/config"
 	"github.com/readium/readium-lcp-server/index"
+	apilcp "github.com/readium/readium-lcp-server/lcpserver/api"
 	lcpserver "github.com/readium/readium-lcp-server/lcpserver/server"
 	"github.com/readium/readium-lcp-server/license"
 	"github.com/readium/readium-lcp-server/logging"
@@ -81,22 +80,11 @@ func main() {
 		log.Println("Server running in production mode, profile " + config.Config.Profile)
 	}
 
-	driver, cnxn := config.GetDatabase(config.Config.LcpServer.Database)
-	log.Println("Database driver " + driver)
-
-	db, err := sql.Open(driver, cnxn)
+	db, err := database.Open("lcp", config.Config.LcpServer.Database)
 	if err != nil {
-		log.Println("Error opening the sql db: " + err.Error())
-		os.Exit(1)
+		log.Fatal(err)
 	}
-
-	if driver == "sqlite3" && !strings.Contains(cnxn, "_journal") {
-		_, err = db.Exec("PRAGMA journal_mode = WAL")
-		if err != nil {
-			log.Println("Error journaling sqlite3: " + err.Error())
-			os.Exit(1)
-		}
-	}
+	defer db.Close()
 
 	idx, err := index.Open(db)
 	if err != nil {
@@ -149,6 +137,12 @@ func main() {
 	HandleSignals()
 
 	parsedPort := strconv.Itoa(config.Config.LcpServer.Port)
+	if !readonly && license.PostgreSQL(lst) {
+		if config.Config.LsdServer.PublicBaseUrl == "" {
+			log.Fatal("LSD notification URL required")
+		}
+		go apilcp.RunNotifications(lst)
+	}
 	s := lcpserver.New(":"+parsedPort, readonly, &idx, &store, &lst, &cert, packager, authenticator)
 	if readonly {
 		log.Println("License server running in readonly mode on port " + parsedPort)
@@ -164,7 +158,7 @@ func main() {
 }
 
 func HandleSignals() {
-	sigChan := make(chan os.Signal)
+	sigChan := make(chan os.Signal, 1)
 	go func() {
 		stacktrace := make([]byte, 1<<20)
 		for sig := range sigChan {
