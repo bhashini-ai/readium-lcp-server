@@ -48,7 +48,9 @@ Use the real writer name covered by the server certificate. Supply credentials
 privately, URL-encoding any password in the file. Mount the trusted CA. Do not
 put secrets in images, Git, command lines or logs. Provision the same new LCP
 signing identity securely on both hosts and configure authenticated LCP/LSD
-callbacks. Old example launchers do not provision these mounts or credentials.
+callbacks. For the [two-host Docker deployment](../../docker/readme.md), the launcher
+sets the database file path for each service and expects the exact URL shape documented
+there, including `sslrootcert=/run/readium/db-ca.pem`.
 
 TCP connections require `verify-full`. The file overrides the YAML database URL.
 A bad file, missing schema, wrong service or standby prevents startup. There

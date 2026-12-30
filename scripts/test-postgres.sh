@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
 for name in $(compgen -v PG); do unset "$name"; done
-unset READIUM_LCP_DATABASE_FILE READIUM_LSD_DATABASE_FILE READIUM_DEVELOPMENT
+unset READIUM_LCP_DATABASE_FILE READIUM_LSD_DATABASE_FILE READIUM_DEVELOPMENT READIUM_WRITER
 root=$(mktemp -d /tmp/readium-test.XXXXXXXX)
 cleanup() {
   if [[ -f "$root/db/postmaster.pid" ]]; then

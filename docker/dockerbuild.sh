@@ -1,38 +1,21 @@
-#!/bin/sh
-
-set -e
-
-PWD=`pwd`
-if [ `basename "$PWD"` = 'docker' ]
-then
-  echo "try cd .. && ./docker/dockerbuild.sh \`pwd\`"
-  exit 1
+#!/usr/bin/env bash
+# Build once. Publication is opt-in; deployment only consumes a registry digest.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if (( $# > 1 )) || [[ ${1:-} != "" && $1 != --publish ]]; then
+  echo "Usage: bash docker/dockerbuild.sh [--publish]" >&2
+  exit 2
 fi
-
-if [ `arch` = "arm64" ]
-then
-  echo "arm64 detected, so, set platform to linux/amd64"
-  PLATFORM=--platform=linux/amd64
-else
-  PLATFORM=
-fi
-
-if [ -d "$1" ] 
-then
-
-  echo "==============="
-  echo "=  LCPSERVER  ="
-  echo "==============="
-  docker build -f docker/Dockerfile --build-arg PORT="$LCP_PORT" --build-arg SERVER_CMD="/usr/bin/lcpserver" -t lcpserver:latest $PLATFORM $1
-
-  echo "==============="
-  echo "=  LSDSERVER  ="
-  echo "==============="
-  docker build -f docker/Dockerfile --build-arg PORT="$LSD_PORT" --build-arg SERVER_CMD="/usr/bin/lsdserver" -t lsdserver:latest $PLATFORM $1
-
-else
-  echo "ERROR arg '$1' doesn't exists"
-  echo "try $0 \`pwd\`"
-  exit 1
-
+changes=$(git status --porcelain)
+[[ -z $changes ]] || { echo "Use a clean, committed checkout." >&2; exit 1; }
+revision=$(git rev-parse --verify HEAD)
+image=registry.bhashini.ai/readium:$revision
+git archive --format=tar "$revision" go.mod go.sum docker/readium.Dockerfile \
+  ':(glob)**/*.go' ':(exclude)frontend' ':(exclude)lcpencrypt' ':(exclude)internal/postgrestest' |
+  docker build --platform linux/amd64 --build-arg REVISION="$revision" \
+    -f docker/readium.Dockerfile -t "$image" -
+echo "Built $image"
+if [[ ${1:-} == --publish ]]; then
+  docker push "$image"
+  echo "Use the manifest digest printed by docker push, not the tag or local image ID."
 fi

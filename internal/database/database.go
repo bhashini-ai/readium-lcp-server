@@ -99,6 +99,13 @@ func Open(service, configured string) (*sql.DB, error) {
 	if err != nil || u.Fragment != "" || u.Opaque != "" {
 		return nil, errors.New("invalid PostgreSQL configuration")
 	}
+	if writer := os.Getenv("READIUM_WRITER"); writer != "" {
+		if u.Hostname() != writer || u.Port() != "5433" || u.User.Username() != service+"_app" ||
+			u.Path != "/readium_"+service || len(q) != 1 || len(q["sslrootcert"]) != 1 ||
+			q.Get("sslrootcert") != "/run/readium/db-ca.pem" {
+			return nil, errors.New("expected the approved writer, service role, database and CA")
+		}
+	}
 	if u.Hostname() == "" && !strings.HasPrefix(q.Get("host"), "/") {
 		return nil, errors.New("explicit PostgreSQL host required")
 	}
@@ -125,13 +132,20 @@ func Open(service, configured string) (*sql.DB, error) {
 	db.SetConnMaxLifetime(5 * time.Minute)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	var ok bool
-	err = db.QueryRowContext(ctx, "SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean FROM readium_schema WHERE service=$1 AND version=1", service).Scan(&ok)
-	if err != nil || !ok {
+	if err := CheckWriter(ctx, db, service); err != nil {
 		db.Close()
-		return nil, errors.New("writable PostgreSQL primary and matching Readium schema v1 required")
+		return nil, err
 	}
 	return db, nil
+}
+
+func CheckWriter(ctx context.Context, db *sql.DB, service string) error {
+	var ok bool
+	err := db.QueryRowContext(ctx, "SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean FROM readium_schema WHERE service=$1 AND version=1", service).Scan(&ok)
+	if err != nil || !ok {
+		return errors.New("writable PostgreSQL primary and matching Readium schema v1 required")
+	}
+	return nil
 }
 
 // Bound network stalls even if the former primary stops responding mid-query.

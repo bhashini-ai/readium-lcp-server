@@ -7,7 +7,6 @@ package main
 
 import (
 	"fmt"
-	"github.com/readium/readium-lcp-server/internal/database"
 	"log"
 	"os"
 	"os/signal"
@@ -21,6 +20,8 @@ import (
 	_ "github.com/microsoft/go-mssqldb"
 
 	"github.com/readium/readium-lcp-server/config"
+	"github.com/readium/readium-lcp-server/internal/database"
+	"github.com/readium/readium-lcp-server/internal/hosting"
 	licensestatuses "github.com/readium/readium-lcp-server/license_statuses"
 	"github.com/readium/readium-lcp-server/logging"
 	apilsd "github.com/readium/readium-lcp-server/lsdserver/api"
@@ -37,8 +38,10 @@ func main() {
 		config_file = "config.yaml"
 	}
 
-	config.ReadConfig(config_file)
-	log.Println("Config from " + config_file)
+	managed, exit := hosting.Configure("lsd", config_file, false)
+	if exit {
+		return
+	}
 
 	readonly = config.Config.LsdServer.ReadOnly
 
@@ -73,6 +76,9 @@ func main() {
 		panic(err)
 	}
 
+	if managed && os.Args[1] == "check" {
+		return
+	}
 	htpasswd := auth.HtpasswdFileProvider(authFile)
 	authenticator := auth.NewBasicAuthenticator("Basic Realm", htpasswd)
 
@@ -95,6 +101,9 @@ func main() {
 		go apilsd.RecoverChanges(hist)
 	}
 	s := lsdserver.New(":"+parsedPort, readonly, goofyMode, &hist, &trns, authenticator)
+	if managed {
+		hosting.Attach(&s.Server, authenticator, db, "lsd", nil)
+	}
 	if readonly {
 		log.Println("License status server running in readonly mode on port " + parsedPort)
 	} else {

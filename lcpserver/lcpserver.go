@@ -7,13 +7,13 @@ package main
 import (
 	"crypto/tls"
 	"fmt"
-	"github.com/readium/readium-lcp-server/internal/database"
 	"log"
 	"os"
 	"os/signal"
 	"runtime"
 	"strconv"
 	"syscall"
+	"time"
 
 	auth "github.com/abbot/go-http-auth"
 	_ "github.com/go-sql-driver/mysql"
@@ -22,6 +22,8 @@ import (
 
 	"github.com/readium/readium-lcp-server/config"
 	"github.com/readium/readium-lcp-server/index"
+	"github.com/readium/readium-lcp-server/internal/database"
+	"github.com/readium/readium-lcp-server/internal/hosting"
 	apilcp "github.com/readium/readium-lcp-server/lcpserver/api"
 	lcpserver "github.com/readium/readium-lcp-server/lcpserver/server"
 	"github.com/readium/readium-lcp-server/license"
@@ -38,8 +40,10 @@ func main() {
 	if config_file = os.Getenv("READIUM_LCPSERVER_CONFIG"); config_file == "" {
 		config_file = "config.yaml"
 	}
-	config.ReadConfig(config_file)
-	log.Println("Config from " + config_file)
+	managed, exit := hosting.Configure("lcp", config_file, license.LCP_PRODUCTION_LIB)
+	if exit {
+		return
+	}
 
 	// read only flag
 	readonly = config.Config.LcpServer.ReadOnly
@@ -68,12 +72,14 @@ func main() {
 		log.Println("Error loading X509 cert: " + err.Error())
 		os.Exit(1)
 	}
-	/* this check is temporarily deactivated. It will be reactivated after a new LCP production lib has been distributed.
-	if config.Config.Profile != "basic" && !license.LCP_PRODUCTION_LIB {
-		log.Println("Can't run in production mode, not built with the proper lib")
-		os.Exit(1)
+	if managed {
+		if err := hosting.CheckSigner(&cert, os.Getenv("READIUM_SIGNER_SHA256"), time.Now()); err != nil {
+			log.Fatal(err)
+		}
+		if err := hosting.CheckStorage(); err != nil {
+			log.Fatal(err)
+		}
 	}
-	*/
 	if config.Config.Profile == "basic" {
 		log.Println("Server running in test mode")
 	} else {
@@ -110,15 +116,15 @@ func main() {
 		store, _ = storage.S3(s3Conf)
 	} else if config.Config.Storage.FileSystem.Directory != "" {
 		storagePath = config.Config.Storage.FileSystem.Directory
-		os.MkdirAll(storagePath, os.ModePerm) //ignore the error, the folder can already exist
+		if !managed {
+			os.MkdirAll(storagePath, os.ModePerm)
+		}
 		store = storage.NewFileSystem(storagePath, config.Config.Storage.FileSystem.URL)
 		log.Println("Storage in", storagePath, " at URL", config.Config.Storage.FileSystem.URL)
 	} else {
 		store = storage.NoStorage()
 		log.Println("No storage created")
 	}
-
-	packager := pack.NewPackager(store, idx, 4)
 
 	authFile := config.Config.LcpServer.AuthFile
 	if authFile == "" {
@@ -131,6 +137,10 @@ func main() {
 		log.Println("Error reaching passwords file: " + err.Error())
 		os.Exit(1)
 	}
+	if managed && os.Args[1] == "check" {
+		return
+	}
+	packager := pack.NewPackager(store, idx, 4)
 	htpasswd := auth.HtpasswdFileProvider(authFile)
 	authenticator := auth.NewBasicAuthenticator("Readium License Content Protection Server", htpasswd)
 
@@ -144,6 +154,9 @@ func main() {
 		go apilcp.RunNotifications(lst)
 	}
 	s := lcpserver.New(":"+parsedPort, readonly, &idx, &store, &lst, &cert, packager, authenticator)
+	if managed {
+		hosting.Attach(&s.Server, authenticator, db, "lcp", &cert)
+	}
 	if readonly {
 		log.Println("License server running in readonly mode on port " + parsedPort)
 	} else {

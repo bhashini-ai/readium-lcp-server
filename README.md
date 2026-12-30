@@ -61,21 +61,11 @@ Docker
 =======
 
 
-To build the master container (lcp+lsd+frontend) :
-
-```
-./docker/dockerbuild.sh `pwd` master
-```
-
-To run it :
-
-```
-./docker/dockerrun.sh
-```
-
-
-go to http://127.0.0.1:8080/frontend
-
+For ai-1 and ai-2, use the [plain Docker deployment guide](docker/readme.md).
+One digest-pinned image runs as two separate containers. Mount only the
+per-service credentials and the encrypted publications required by LCP.
+No Docker Compose or host-local SQLite is involved. The bundled basic profile
+is for testing only; do not use it for production protection.
 
 Executables
 ===========

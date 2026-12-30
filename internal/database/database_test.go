@@ -33,3 +33,18 @@ func TestDialect(t *testing.T) {
 		t.Fatal("incorrect positional binding")
 	}
 }
+
+func TestManagedWriterRestrictions(t *testing.T) {
+	t.Setenv("READIUM_WRITER", "writer.example.org")
+	path := filepath.Join(t.TempDir(), "database.url")
+	t.Setenv("READIUM_LCP_DATABASE_FILE", path)
+	valid := "postgresql://lcp_app:synthetic@writer.example.org:5433/readium_lcp?sslrootcert=/run/readium/db-ca.pem"
+	for from, to := range map[string]string{"lcp_app": "lsd_app", "writer.example.org": "localhost", "5433": "5432", "readium_lcp": "readium_lsd", "db-ca.pem": "db-ca.pem&sslmode=disable"} {
+		if err := os.WriteFile(path, []byte(strings.Replace(valid, from, to, 1)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open("lcp", ""); err == nil || !strings.Contains(err.Error(), "approved writer") || strings.Contains(err.Error(), "synthetic") {
+			t.Fatal("expected sanitized rejection before connecting", from)
+		}
+	}
+}
