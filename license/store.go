@@ -28,6 +28,7 @@ type Store interface {
 }
 
 type sqlStore struct {
+	wake              chan struct{}
 	db                database.DB
 	dbGetByID         *sql.Stmt
 	dbList            *sql.Stmt
@@ -65,6 +66,9 @@ func (s *sqlStore) ListAll(pageSize int, pageNum int) func() (LicenseReport, err
 		if rows.Next() {
 			err = rows.Scan(&l.ID, &l.User.ID, &l.Provider, &l.Issued, &l.Updated,
 				&l.Rights.Print, &l.Rights.Copy, &l.Rights.Start, &l.Rights.End, &l.ContentID)
+			if err != nil {
+				rows.Close()
+			}
 		} else {
 			err = rows.Err()
 			rows.Close()
@@ -99,6 +103,9 @@ func (s *sqlStore) ListByContentID(contentID string, pageSize int, pageNum int) 
 		if rows.Next() {
 			err = rows.Scan(&l.ID, &l.User.ID, &l.Provider, &l.Issued, &l.Updated,
 				&l.Rights.Print, &l.Rights.Copy, &l.Rights.Start, &l.Rights.End, &l.ContentID)
+			if err != nil {
+				rows.Close()
+			}
 		} else {
 			err = rows.Err()
 			rows.Close()
@@ -249,7 +256,10 @@ func Open(raw *sql.DB) (store Store, err error) {
 		return
 	}
 
-	store = &sqlStore{db, dbGetByID, dbList, dbListByContentID}
+	store = &sqlStore{
+		wake: make(chan struct{}, 1), db: db, dbGetByID: dbGetByID,
+		dbList: dbList, dbListByContentID: dbListByContentID,
+	}
 	return
 }
 

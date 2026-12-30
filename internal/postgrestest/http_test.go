@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +47,7 @@ func TestHTTPReplay(t *testing.T) {
 	old := config.Config
 	defer func() { config.Config = old }()
 	config.Config.Profile = "basic"
+	config.Config.LicenseStatus.Renew = true
 	config.Config.LicenseStatus.RenewDays = 1
 	config.Config.LicenseStatus.RentingDays = 10
 	config.Config.LicenseStatus.Register = false
@@ -94,6 +96,16 @@ func TestHTTPReplay(t *testing.T) {
 			t.Fatal("missing or different license")
 		}
 		id = signed.ID
+		select {
+		case <-license.NotificationWake(licenses):
+			if i != 0 {
+				t.Fatal("duplicate acquisition woke dispatcher")
+			}
+		default:
+			if i == 0 {
+				t.Fatal("no wakeup after issuance")
+			}
+		}
 	}
 	found, err := license.DeliverOne(licenses, func(l license.License) int {
 		w := httptest.NewRecorder()
@@ -110,24 +122,56 @@ func TestHTTPReplay(t *testing.T) {
 	if rejected.Code != http.StatusBadRequest {
 		t.Fatal("accepted an unkeyed rights change")
 	}
+	config.Config.LicenseStatus.Renew = false
+	config.Config.LicenseStatus.Return = false
+	request := func(key string) *http.Request {
+		return mux.SetURLVars(httptest.NewRequest("GET", "/", nil), map[string]string{"key": key, "license_id": key})
+	}
+	for _, handler := range []func(http.ResponseWriter, *http.Request, lsd.Server){lsd.LendingRenewal, lsd.LendingReturn} {
+		w := httptest.NewRecorder()
+		handler(w, request(id), s)
+		if w.Code != 403 {
+			t.Fatalf("disabled action returned %d", w.Code)
+		}
+	}
+	config.Config.LicenseStatus.Renew = true
+	var patches atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "PATCH" || r.URL.Path != "/licenses/"+id || r.Header.Get("Idempotency-Key") == "" {
 			t.Error("invalid PATCH")
 		}
-		lcp.UpdateLicense(w, mux.SetURLVars(r, map[string]string{"license_id": id}), g)
+		rec := httptest.NewRecorder()
+		lcp.UpdateLicense(rec, mux.SetURLVars(r, map[string]string{"license_id": id}), g)
+		if patches.Add(1) == 1 {
+			w.WriteHeader(503) // The PATCH committed but LSD did not receive its success response.
+			return
+		}
+		w.WriteHeader(rec.Code)
 	}))
 	defer server.Close()
 	config.Config.LcpServer.PublicBaseUrl = server.URL
-	for _, code := range []int{400, 200, 200} {
+	for _, code := range []int{400, 503, 200, 200} {
 		w := httptest.NewRecorder()
 		r := mux.SetURLVars(httptest.NewRequest("PUT", "/renew?id=test&name=test", nil), map[string]string{"key": id})
-		if code == 200 {
+		if code != 400 {
 			r.Header.Set("Idempotency-Key", "same-renewal")
 		}
 		lsd.LendingRenewal(w, r, s)
+		if code == 503 {
+			checkStatusReads(t, s, id, 503)
+		}
 		if w.Code != code {
 			t.Fatalf("renewal %d, want %d", w.Code, code)
 		}
+	}
+	if patches.Load() != 2 {
+		t.Fatalf("unexpected patch attempts %d", patches.Load())
+	}
+	checkStatusReads(t, s, "unknown", 404)
+	w := httptest.NewRecorder()
+	lsd.GetLicenseStatusDocument(w, request(id), s)
+	if w.Code != 200 {
+		t.Fatalf("status not restored: %d", w.Code)
 	}
 	saved, err := licenses.Get(id)
 	must(t, err)
@@ -139,11 +183,35 @@ func TestHTTPReplay(t *testing.T) {
 	if w := ready(); w.Code != 200 || strings.TrimSpace(w.Body.String()) != "[]" {
 		t.Fatal("expected empty readiness page")
 	}
+	must(t, other.Close())
+	checkStatusReads(t, s, id, 503)
 	must(t, db.Close())
+	w = httptest.NewRecorder()
+	lcp.GetLicense(w, request(id), g)
+	if w.Code != 503 || strings.Contains(w.Body.String(), "database is closed") {
+		t.Fatal("closed license store must return a sanitized 503")
+	}
+	w = httptest.NewRecorder()
+	lcp.GetContent(w, call("GET", nil), g)
+	if w.Code != 503 || strings.Contains(w.Body.String(), "database is closed") {
+		t.Fatal("closed publication index must return a sanitized 503")
+	}
 	if ready().Code != 503 {
 		t.Fatal("readiness accepted a closed database")
 	}
 	if !saved.Rights.End.Equal(end.Add(24 * time.Hour)) {
 		t.Fatal("duplicate extension")
+	}
+}
+
+func checkStatusReads(t *testing.T, s statusServer, id string, want int) {
+	t.Helper()
+	for _, handler := range []func(http.ResponseWriter, *http.Request, lsd.Server){lsd.GetLicenseStatusDocument, lsd.GetFreshLicense, lsd.ListRegisteredDevices} {
+		w := httptest.NewRecorder()
+		r := mux.SetURLVars(httptest.NewRequest("GET", "/", nil), map[string]string{"key": id})
+		handler(w, r, s)
+		if w.Code != want || strings.Contains(w.Body.String(), "database is closed") || strings.Contains(w.Body.String(), "\"active\"") {
+			t.Fatalf("unsafe status response: got %d, want %d", w.Code, want)
+		}
 	}
 }

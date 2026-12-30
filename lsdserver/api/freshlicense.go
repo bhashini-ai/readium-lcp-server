@@ -45,7 +45,8 @@ func GetFreshLicense(w http.ResponseWriter, r *http.Request, s Server) {
 	// check if the license is known from the Status Document Server
 	statusDoc, err := s.LicenseStatuses().GetByLicenseID(licenseID)
 	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusNotFound)
+		statusReadError(w, r, err)
+		return
 	}
 
 	// get a fresh license from the License Server (as []byte)

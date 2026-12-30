@@ -40,6 +40,16 @@ func open(t *testing.T, service string) *sql.DB {
 	db, err := database.Open(service, "")
 	must(t, err)
 	t.Cleanup(func() { db.Close() })
+	if db.Stats().MaxOpenConnections != 12 {
+		t.Fatal("unexpected connection cap")
+	}
+	var bounded bool
+	must(t, db.QueryRow(`SELECT current_setting('statement_timeout')::interval = interval '15 seconds'
+		AND current_setting('lock_timeout')::interval = interval '3 seconds'
+		AND current_setting('idle_in_transaction_session_timeout')::interval = interval '15 seconds'`).Scan(&bounded))
+	if !bounded {
+		t.Fatal("driver did not apply PostgreSQL timeouts")
+	}
 	return db
 }
 
@@ -193,6 +203,15 @@ func TestTwoInstances(t *testing.T) {
 	if err == nil {
 		t.Fatal("accepted unconfirmed patch")
 	}
+	if _, err := docs[1].GetByID(active.ID); err != database.ErrUnavailable {
+		t.Fatal("second host served a pending status by ID")
+	}
+	if _, err := docs[1].GetByLicenseID(id); err != database.ErrUnavailable {
+		t.Fatal("second host served a pending status by reference")
+	}
+	if _, err := docs[1].List(4, 1, 0)(); err != database.ErrUnavailable {
+		t.Fatal("status list served a pending status")
+	}
 	if err := ls.Register(docs[1], active, ev); err != database.ErrConflict {
 		t.Fatal("pending operation not protected")
 	}
@@ -221,10 +240,18 @@ func TestTwoInstances(t *testing.T) {
 	if !l.Rights.End.Equal(now) {
 		t.Fatal("delayed renewal undid revocation")
 	}
+	if latest, err := events[0].CheckDeviceStatus(active.ID, "0"); err != nil || latest != "revoke" {
+		t.Fatal("same-time events must use the latest event ID", latest, err)
+	}
+	var prev int
 	history := events[1].GetByLicenseStatusId(active.ID)
 	for i := 0; i < 6; i++ {
-		_, err = history()
+		event, err := history()
 		must(t, err)
+		if event.ID <= prev {
+			t.Fatal("same-time events out of order")
+		}
+		prev = event.ID
 	}
 	if _, err = history(); err != transactions.ErrNotFound {
 		t.Fatal("duplicate history")

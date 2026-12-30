@@ -89,9 +89,11 @@ func (i dbTransactions) GetByLicenseStatusId(licenseStatusFk int) func() (Event,
 
 		if rows.Next() {
 			err = rows.Scan(&e.ID, &e.DeviceName, &e.Timestamp, &typeInt, &e.DeviceId, &e.LicenseStatusFk)
-			if err == nil {
-				e.Type = status.EventTypes[typeInt]
+			if err != nil {
+				rows.Close()
+				return Event{}, err
 			}
+			e.Type = status.EventTypes[typeInt]
 		} else {
 			err = rows.Err()
 			rows.Close()
@@ -115,6 +117,9 @@ func (i dbTransactions) ListRegisteredDevices(licenseStatusFk int) func() (Devic
 		var err error
 		if rows.Next() {
 			err = rows.Scan(&d.DeviceId, &d.DeviceName, &d.Timestamp)
+			if err != nil {
+				rows.Close()
+			}
 		} else {
 			err = rows.Err()
 			rows.Close()
@@ -138,6 +143,7 @@ func (i dbTransactions) CheckDeviceStatus(licenseStatusFk int, deviceId string) 
 		if err == sql.ErrNoRows {
 			return typeString, nil
 		}
+		return "", err
 	}
 	typeString = status.EventTypes[typeInt]
 	return typeString, err
@@ -158,13 +164,13 @@ func Open(raw *sql.DB) (t Transactions, err error) {
 		}
 	}
 
-	// select an event by its id
-	dbGet, err := db.Prepare("SELECT * FROM event WHERE id = ?")
+	const fields = "id,device_name,timestamp,type,device_id,license_status_fk"
+	dbGet, err := db.Prepare("SELECT " + fields + " FROM event WHERE id = ?")
 	if err != nil {
 		return
 	}
 
-	dbGetByStatusID, err := db.Prepare("SELECT * FROM event WHERE license_status_fk = ?")
+	dbGetByStatusID, err := db.Prepare("SELECT " + fields + " FROM event WHERE license_status_fk = ? ORDER BY timestamp ASC, id ASC")
 	if err != nil {
 		return
 	}
@@ -173,17 +179,17 @@ func Open(raw *sql.DB) (t Transactions, err error) {
 	var dbCheckDeviceStatus *sql.Stmt
 	if driver == "mssql" {
 		dbCheckDeviceStatus, err = db.Prepare(`SELECT TOP 1 type FROM event WHERE license_status_fk = ?
-		AND device_id = ? ORDER BY timestamp DESC`)
+		AND device_id = ? ORDER BY timestamp DESC, id DESC`)
 	} else {
 		dbCheckDeviceStatus, err = db.Prepare(`SELECT type FROM event WHERE license_status_fk = ?
-		AND device_id = ? ORDER BY timestamp DESC LIMIT 1`)
+		AND device_id = ? ORDER BY timestamp DESC, id DESC LIMIT 1`)
 	}
 	if err != nil {
 		return
 	}
 
 	dbListRegisteredDevices, err := db.Prepare(`SELECT device_id,
-	device_name, timestamp  FROM event  WHERE license_status_fk = ? AND type = 1`)
+	device_name, timestamp  FROM event  WHERE license_status_fk = ? AND type = 1 ORDER BY timestamp ASC, id ASC`)
 	if err != nil {
 		return
 	}

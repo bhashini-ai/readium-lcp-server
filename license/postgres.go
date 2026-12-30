@@ -28,7 +28,8 @@ func Issue(s Store, input License, key string) (License, error) {
 	if !PostgreSQL(s) {
 		return input, s.Add(input)
 	}
-	db := s.(*sqlStore).db
+	st := s.(*sqlStore)
+	db := st.db
 	if key == "" { // Books has one acquisition identity per provider, reader and publication.
 		key = "books"
 	} else {
@@ -73,7 +74,17 @@ func Issue(s Store, input License, key string) (License, error) {
 	if err != nil || tx.Commit() != nil {
 		return License{}, database.ErrUnavailable
 	}
+	// Coalesce local wakeups. The durable queue remains authoritative on both hosts.
+	select {
+	case st.wake <- struct{}{}:
+	default:
+	}
 	return input, nil
+}
+
+// NotificationWake signals committed work to this store's local dispatcher.
+func NotificationWake(s Store) <-chan struct{} {
+	return s.(*sqlStore).wake
 }
 
 // PatchEnd records the operation in the same transaction as the rights change.

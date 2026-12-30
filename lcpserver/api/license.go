@@ -280,7 +280,7 @@ func GetLicense(w http.ResponseWriter, r *http.Request, s Server) {
 		problem.Error(w, r, problem.Problem{Detail: e.Error()}, http.StatusNotFound)
 		return
 	} else if e != nil {
-		problem.Error(w, r, problem.Problem{Detail: e.Error()}, http.StatusBadRequest)
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	// get the input body.
@@ -323,7 +323,7 @@ func GetLicense(w http.ResponseWriter, r *http.Request, s Server) {
 	// build the license
 	err = buildLicense(&licOut, s, true)
 	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+		operationError(w, err)
 		return
 	}
 
@@ -417,7 +417,7 @@ func GetLicensedPublication(w http.ResponseWriter, r *http.Request, s Server) {
 		problem.Error(w, r, problem.Problem{Detail: e.Error()}, http.StatusNotFound)
 		return
 	} else if e != nil {
-		problem.Error(w, r, problem.Problem{Detail: e.Error()}, http.StatusBadRequest)
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	// copy useful data from licIn to LicOut
@@ -425,7 +425,7 @@ func GetLicensedPublication(w http.ResponseWriter, r *http.Request, s Server) {
 	// build the license
 	err = buildLicense(&licOut, s, true)
 	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+		operationError(w, err)
 		return
 	}
 	// build a licensed publication
@@ -441,7 +441,7 @@ func GetLicensedPublication(w http.ResponseWriter, r *http.Request, s Server) {
 	// FIXME: redundant as the content location has been set in a link (publication)
 	content, err1 := s.Index().Get(licOut.ContentID)
 	if err1 != nil {
-		problem.Error(w, r, problem.Problem{Detail: err1.Error(), Instance: licOut.ContentID}, http.StatusInternalServerError)
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	location := content.Location
@@ -503,7 +503,7 @@ func GenerateLicensedPublication(w http.ResponseWriter, r *http.Request, s Serve
 	// FIXME: redundant as the content location has been set in a link (publication)
 	content, err1 := s.Index().Get(lic.ContentID)
 	if err1 != nil {
-		problem.Error(w, r, problem.Problem{Detail: err1.Error(), Instance: lic.ContentID}, http.StatusInternalServerError)
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	location := content.Location
@@ -551,7 +551,7 @@ func UpdateLicense(w http.ResponseWriter, r *http.Request, s Server) {
 		problem.Error(w, r, problem.Problem{Detail: e.Error()}, http.StatusNotFound)
 		return
 	} else if e != nil {
-		problem.Error(w, r, problem.Problem{Detail: e.Error()}, http.StatusBadRequest)
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	if licIn.Rights == nil {
@@ -701,7 +701,10 @@ func ListLicensesForContent(w http.ResponseWriter, r *http.Request, s Server) {
 	if err == index.ErrNotFound {
 		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusNotFound)
 		return
-	} //other errors pass, but will probably reoccur
+	} else if err != nil {
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if r.FormValue("page") != "" {
 		page, err = strconv.ParseInt(r.FormValue("page"), 10, 32)
 		if err != nil {
@@ -862,8 +865,13 @@ func sendStatus(l license.License) int {
 func RunNotifications(s license.Store) {
 	for {
 		found, err := license.DeliverOne(s, sendStatus)
-		if !found || err != nil {
+		if err != nil {
 			time.Sleep(time.Second)
+		} else if !found {
+			select {
+			case <-license.NotificationWake(s):
+			case <-time.After(time.Second):
+			}
 		}
 	}
 }

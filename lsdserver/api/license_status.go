@@ -57,12 +57,20 @@ func CreateLicenseStatusDocument(w http.ResponseWriter, r *http.Request, s Serve
 		return
 	}
 	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+		changeError(w, err)
 		return
 	}
 
 	// must come *after* w.Header().Add()/Set(), but before w.Write()
 	w.WriteHeader(http.StatusCreated)
+}
+
+func statusReadError(w http.ResponseWriter, r *http.Request, err error) {
+	if err == licensestatuses.ErrNotFound {
+		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusNotFound)
+		return
+	}
+	problem.Error(w, r, problem.Problem{Detail: "License status unavailable"}, http.StatusServiceUnavailable)
 }
 
 // GetLicenseStatusDocument gets a license status from the db by license id
@@ -77,12 +85,7 @@ func GetLicenseStatusDocument(w http.ResponseWriter, r *http.Request, s Server) 
 
 	licenseStatus, err := s.LicenseStatuses().GetByLicenseID(licenseID)
 	if err != nil {
-		if err == licensestatuses.ErrNotFound {
-			problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusNotFound)
-			return
-		}
-
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+		statusReadError(w, r, err)
 		return
 	}
 
@@ -102,7 +105,7 @@ func GetLicenseStatusDocument(w http.ResponseWriter, r *http.Request, s Server) 
 			// update the db
 			err = s.LicenseStatuses().Update(*licenseStatus)
 			if err != nil {
-				problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+				changeError(w, err)
 				return
 			}
 		}
@@ -110,7 +113,7 @@ func GetLicenseStatusDocument(w http.ResponseWriter, r *http.Request, s Server) 
 
 	err = fillLicenseStatus(licenseStatus, r, s)
 	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+		statusReadError(w, r, err)
 		return
 	}
 
@@ -159,12 +162,7 @@ func RegisterDevice(w http.ResponseWriter, r *http.Request, s Server) {
 	// check the existence of the license in the lsd server
 	licenseStatus, err := s.LicenseStatuses().GetByLicenseID(licenseID)
 	if err != nil {
-		if err == licensestatuses.ErrNotFound {
-			problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusNotFound)
-			return
-		}
-		// unknown error
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+		statusReadError(w, r, err)
 		return
 	}
 
@@ -223,7 +221,7 @@ func RegisterDevice(w http.ResponseWriter, r *http.Request, s Server) {
 			// update the license status in db
 			err = s.LicenseStatuses().Update(*licenseStatus)
 			if err != nil {
-				problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+				changeError(w, err)
 				return
 			}
 			// add a log
@@ -236,7 +234,7 @@ func RegisterDevice(w http.ResponseWriter, r *http.Request, s Server) {
 	// fill the updated license status
 	err = fillLicenseStatus(licenseStatus, r, s)
 	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+		statusReadError(w, r, err)
 		return
 	}
 	// the device count must not be sent back to the caller
@@ -253,20 +251,19 @@ func RegisterDevice(w http.ResponseWriter, r *http.Request, s Server) {
 // LendingReturn checks that the calling device is activated, then modifies
 // the end date associated with the given license & returns updated and filled license status
 func LendingReturn(w http.ResponseWriter, r *http.Request, s Server) {
+	if !config.Config.LicenseStatus.Return {
+		problem.Error(w, r, problem.Problem{Detail: "Return disabled"}, http.StatusForbidden)
+		return
+	}
 	w.Header().Set("Content-Type", api.ContentType_LSD_JSON)
 	vars := mux.Vars(r)
 	licenseID := vars["key"]
 
 	var msg string
 
-	licenseStatus, err := s.LicenseStatuses().GetByLicenseID(licenseID)
+	licenseStatus, err := licensestatuses.ForChange(s.LicenseStatuses(), licenseID)
 	if err != nil {
-		if err == licensestatuses.ErrNotFound {
-			problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusNotFound)
-			return
-		}
-
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+		statusReadError(w, r, err)
 		return
 	}
 
@@ -280,6 +277,10 @@ func LendingReturn(w http.ResponseWriter, r *http.Request, s Server) {
 		return
 	}
 
+	if licenseStatus.CurrentEndLicense == nil || !licenseStatus.CurrentEndLicense.After(time.Now()) {
+		problem.Error(w, r, problem.Problem{Detail: "An unexpired loan is required"}, http.StatusForbidden)
+		return
+	}
 	// add a log
 	logging.Print("Return the Publication from Device " + deviceName + " with id " + deviceID + " for License " + licenseID)
 
@@ -312,7 +313,7 @@ func LendingReturn(w http.ResponseWriter, r *http.Request, s Server) {
 	// fill the license status
 	err = fillLicenseStatus(licenseStatus, r, s)
 	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+		statusReadError(w, r, err)
 		return
 	}
 
@@ -334,6 +335,10 @@ func LendingReturn(w http.ResponseWriter, r *http.Request, s Server) {
 // the current end date plus a configuration parameter.
 // Note: as per the spec, a non-registered device can renew a loan.
 func LendingRenewal(w http.ResponseWriter, r *http.Request, s Server) {
+	if !config.Config.LicenseStatus.Renew || config.Config.LicenseStatus.RentingDays <= 0 {
+		problem.Error(w, r, problem.Problem{Detail: "Renewal disabled"}, http.StatusForbidden)
+		return
+	}
 	w.Header().Set("Content-Type", api.ContentType_LSD_JSON)
 	vars := mux.Vars(r)
 
@@ -356,13 +361,9 @@ func LendingRenewal(w http.ResponseWriter, r *http.Request, s Server) {
 	}
 
 	// get the license status
-	licenseStatus, err := s.LicenseStatuses().GetByLicenseID(licenseID)
+	licenseStatus, err := licensestatuses.ForChange(s.LicenseStatuses(), licenseID)
 	if err != nil {
-		if err == licensestatuses.ErrNotFound {
-			problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusNotFound)
-			return
-		}
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+		statusReadError(w, r, err)
 		return
 	}
 
@@ -382,6 +383,10 @@ func LendingRenewal(w http.ResponseWriter, r *http.Request, s Server) {
 		return
 	}
 	currentEnd = *licenseStatus.CurrentEndLicense
+	if !currentEnd.After(time.Now()) {
+		problem.Error(w, r, problem.Problem{Detail: "The loan has expired"}, http.StatusForbidden)
+		return
+	}
 	//log.Print("Lending renewal activated. Current end date " + currentEnd.UTC().Format(time.RFC3339))
 
 	var suggestedEnd time.Time
@@ -455,7 +460,7 @@ func LendingRenewal(w http.ResponseWriter, r *http.Request, s Server) {
 	// fill the localized 'message', the 'links' and 'event' objects in the license status
 	err = fillLicenseStatus(licenseStatus, r, s)
 	if err != nil {
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+		statusReadError(w, r, err)
 		return
 	}
 	// return the updated license status to the caller
@@ -568,12 +573,7 @@ func ListRegisteredDevices(w http.ResponseWriter, r *http.Request, s Server) {
 
 	licenseStatus, err := s.LicenseStatuses().GetByLicenseID(licenseID)
 	if err != nil {
-		if err == licensestatuses.ErrNotFound {
-			problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusNotFound)
-			return
-		}
-
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+		statusReadError(w, r, err)
 		return
 	}
 
@@ -614,15 +614,9 @@ func LendingCancellation(w http.ResponseWriter, r *http.Request, s Server) {
 	logging.Print("Revoke or Cancel the License " + licenseID)
 
 	// get the current license status
-	licenseStatus, err := s.LicenseStatuses().GetByLicenseID(licenseID)
+	licenseStatus, err := licensestatuses.ForChange(s.LicenseStatuses(), licenseID)
 	if err != nil {
-		// erroneous license id
-		if err == licensestatuses.ErrNotFound {
-			problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusNotFound)
-			return
-		}
-		// other error
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+		statusReadError(w, r, err)
 		return
 	}
 	// get the partial license status document
@@ -682,26 +676,17 @@ func makeLicenseStatus(license license.License, ls *licensestatuses.LicenseStatu
 
 	registerAvailable := config.Config.LicenseStatus.Register
 
-	if license.Rights == nil || license.Rights.End == nil {
-		// The publication was purchased (not a loan), so we do not set LSD.PotentialRights.End
-		ls.CurrentEndLicense = nil
-	} else {
-		// license.Rights.End exists => this is a loan
-		endFromLicense := license.Rights.End.Add(0)
-		ls.CurrentEndLicense = &endFromLicense
-		ls.PotentialRights = new(licensestatuses.PotentialRights)
-
-		rentingDays := config.Config.LicenseStatus.RentingDays
-		if rentingDays > 0 {
-			endFromConfig := license.Issued.Add(time.Hour * 24 * time.Duration(rentingDays))
-
-			if endFromLicense.After(endFromConfig) {
-				ls.PotentialRights.End = &endFromLicense
-			} else {
-				ls.PotentialRights.End = &endFromConfig
+	ls.CurrentEndLicense, ls.PotentialRights = nil, nil
+	if license.Rights != nil && license.Rights.End != nil {
+		end := *license.Rights.End
+		ls.CurrentEndLicense = &end
+		policy := config.Config.LicenseStatus
+		if policy.Renew && policy.RentingDays > 0 {
+			limit := license.Issued.Add(time.Hour * 24 * time.Duration(policy.RentingDays))
+			if end.After(limit) {
+				limit = end
 			}
-		} else {
-			ls.PotentialRights.End = &endFromLicense
+			ls.PotentialRights = &licensestatuses.PotentialRights{End: &limit}
 		}
 	}
 
@@ -750,7 +735,10 @@ func makeLinks(ls *licensestatuses.LicenseStatus) {
 	registerAvailable := config.Config.LicenseStatus.Register && usableLicense
 	licenseHasRightsEnd := ls.CurrentEndLicense != nil && !(*ls.CurrentEndLicense).IsZero()
 	returnAvailable := config.Config.LicenseStatus.Return && licenseHasRightsEnd && usableLicense
-	renewAvailable := config.Config.LicenseStatus.Renew && licenseHasRightsEnd && usableLicense
+	if !config.Config.LicenseStatus.Renew || config.Config.LicenseStatus.RentingDays <= 0 {
+		ls.PotentialRights = nil
+	}
+	renewAvailable := ls.PotentialRights != nil && ls.PotentialRights.End != nil && licenseHasRightsEnd && ls.Status == status.STATUS_ACTIVE
 	renewPageUrl := config.Config.LicenseStatus.RenewPageUrl
 	renewCustomUrl := config.Config.LicenseStatus.RenewCustomUrl
 

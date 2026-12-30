@@ -106,6 +106,9 @@ func (i dbIndex) List() func() (Content, error) {
 		var err error
 		if rows.Next() {
 			err = rows.Scan(&c.ID, &c.EncryptionKey, &c.Location, &c.Length, &c.Sha256, &c.Type)
+			if err != nil {
+				rows.Close()
+			}
 		} else {
 			err = rows.Err()
 			rows.Close()

@@ -36,50 +36,7 @@ type dbLicenseStatuses struct {
 
 // Get retrieves a license status by id
 func (i dbLicenseStatuses) GetByID(id int) (*LicenseStatus, error) {
-	var statusDB int64
-	ls := LicenseStatus{}
-
-	var potentialRightsEnd *time.Time
-	var licenseUpdate *time.Time
-	var statusUpdate *time.Time
-
-	row := i.dbGet.QueryRow(id)
-	dest := []interface{}{&ls.ID, &statusDB, &licenseUpdate, &statusUpdate, &ls.DeviceCount, &potentialRightsEnd, &ls.LicenseRef, &ls.CurrentEndLicense}
-	if i.db.Postgres {
-		dest = append(dest, &ls.Revision)
-	}
-	err := row.Scan(dest...)
-
-	if err == nil {
-		status.GetStatus(statusDB, &ls.Status)
-
-		ls.Updated = new(Updated)
-
-		if (potentialRightsEnd != nil) && (!(*potentialRightsEnd).IsZero()) {
-			ls.PotentialRights = new(PotentialRights)
-			ls.PotentialRights.End = potentialRightsEnd
-		}
-
-		ls.Updated.Status = statusUpdate
-		ls.Updated.License = licenseUpdate
-		// fix an issue with clients which test that the date of last update of the license
-		// is after the date of creation of the X509 certificate.
-		// Associated with a fix to the license server.
-		if config.Config.LcpServer.CertDate != "" {
-			certDate, err := time.Parse("2006-01-02", config.Config.LcpServer.CertDate)
-			if err == nil {
-				if ls.Updated.License == nil || ls.Updated.License.Before(certDate) {
-					ls.Updated.License = &certDate
-				}
-			}
-		}
-	} else {
-		if err == sql.ErrNoRows {
-			return nil, ErrNotFound
-		}
-	}
-
-	return &ls, err
+	return i.readStatus(i.dbGet.QueryRow(id), false)
 }
 
 // Add adds license status to database
@@ -143,11 +100,17 @@ func (i dbLicenseStatuses) List(deviceLimit int64, limit int64, offset int64) fu
 		ls := LicenseStatus{}
 		ls.Updated = new(Updated)
 		if rows.Next() {
-			err = rows.Scan(&ls.ID, &statusDB, &ls.Updated.License, &ls.Updated.Status, &ls.DeviceCount, &ls.LicenseRef)
-
-			if err == nil {
-				status.GetStatus(statusDB, &ls.Status)
+			var pending bool
+			dest := []interface{}{&ls.ID, &statusDB, &ls.Updated.License, &ls.Updated.Status, &ls.DeviceCount, &ls.LicenseRef}
+			if i.db.Postgres {
+				dest = append(dest, &pending)
 			}
+			err = rows.Scan(dest...)
+			if err != nil || pending {
+				rows.Close()
+				return LicenseStatus{}, database.ErrUnavailable
+			}
+			status.GetStatus(statusDB, &ls.Status)
 		} else {
 			err = rows.Err()
 			rows.Close()
@@ -161,6 +124,20 @@ func (i dbLicenseStatuses) List(deviceLimit int64, limit int64, offset int64) fu
 
 // GetByLicenseID gets license status by license id (uuid)
 func (i dbLicenseStatuses) GetByLicenseID(licenseID string) (*LicenseStatus, error) {
+	return i.readStatus(i.dbGetByLicenseID.QueryRow(licenseID), false)
+}
+
+// ForChange lets a matching retry resume a pending operation. Change still
+// checks the revision, operation identity and request fingerprint under lock.
+func ForChange(s LicenseStatuses, ref string) (*LicenseStatus, error) {
+	if st, ok := s.(dbLicenseStatuses); ok && st.db.Postgres {
+		return st.readStatus(st.dbGetByLicenseID.QueryRow(ref), true)
+	}
+	return s.GetByLicenseID(ref)
+}
+
+func (i dbLicenseStatuses) readStatus(row *sql.Row, forChange bool) (*LicenseStatus, error) {
+	var pending bool
 	var statusDB int64
 	ls := LicenseStatus{}
 
@@ -168,12 +145,14 @@ func (i dbLicenseStatuses) GetByLicenseID(licenseID string) (*LicenseStatus, err
 	var licenseUpdate *time.Time
 	var statusUpdate *time.Time
 
-	row := i.dbGetByLicenseID.QueryRow(licenseID)
 	dest := []interface{}{&ls.ID, &statusDB, &licenseUpdate, &statusUpdate, &ls.DeviceCount, &potentialRightsEnd, &ls.LicenseRef, &ls.CurrentEndLicense}
 	if i.db.Postgres {
-		dest = append(dest, &ls.Revision)
+		dest = append(dest, &ls.Revision, &pending)
 	}
 	err := row.Scan(dest...)
+	if err == nil && pending && !forChange {
+		return nil, database.ErrUnavailable
+	}
 
 	if err == nil {
 		status.GetStatus(statusDB, &ls.Status)
@@ -265,8 +244,12 @@ func Open(raw *sql.DB) (l LicenseStatuses, err error) {
 	}
 
 	fields := "id,status,license_updated,status_updated,device_count,potential_rights_end,license_ref,rights_end"
+	listFields := "id,status,license_updated,status_updated,device_count,license_ref"
 	if db.Postgres {
-		fields += ",revision"
+		// Read the status and its in-flight flag in the same PostgreSQL snapshot.
+		const pending = ",EXISTS (SELECT 1 FROM rights_change c WHERE c.license_status_fk=license_status.id AND NOT c.completed)"
+		fields += ",revision" + pending
+		listFields += pending
 	}
 	dbGet, err := db.Prepare("SELECT " + fields + " FROM license_status WHERE id = ?")
 	if err != nil {
@@ -275,10 +258,10 @@ func Open(raw *sql.DB) (l LicenseStatuses, err error) {
 
 	var dbList *sql.Stmt
 	if driver == "mssql" {
-		dbList, err = db.Prepare(`SELECT id, status, license_updated, status_updated, device_count, license_ref FROM license_status WHERE device_count >= ?
+		dbList, err = db.Prepare(`SELECT ` + listFields + ` FROM license_status WHERE device_count >= ?
 		ORDER BY id DESC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY`)
 	} else {
-		dbList, err = db.Prepare(`SELECT id, status, license_updated, status_updated, device_count, license_ref FROM license_status WHERE device_count >= ?
+		dbList, err = db.Prepare(`SELECT ` + listFields + ` FROM license_status WHERE device_count >= ?
 		ORDER BY id DESC LIMIT ? OFFSET ?`)
 
 	}

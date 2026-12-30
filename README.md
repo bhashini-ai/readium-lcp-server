@@ -24,7 +24,7 @@ Prerequisites
 Binaries are only pre-built on demand and for a service fee, therefore in the general case you'll need to get a working Golang installation. 
 Please refer to the official Go documentation for installation procedures at https://golang.org/.
 
-This software is working with *go 1.16* or higher. It is currently maintained using *go 1.20* (July 2023). 
+This branch requires Go 1.21 or later for the PostgreSQL driver. The managed Docker build uses Go 1.25.
 
 You must put in place:
 
@@ -117,7 +117,7 @@ This is why the installation of the Frontend Test Server is not described in the
 Install
 =======
 
-Assuming a working Go installation (*go 1.16* or higher) ...
+Use Go 1.21 or later. For the two-host deployment, build this checkout rather than installing upstream binaries. See [PostgreSQL setup and recovery](dbmodel/postgres/README.md).
 
 ### On Linux and MacOS: the easy route
 

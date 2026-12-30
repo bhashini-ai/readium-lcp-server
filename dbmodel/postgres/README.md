@@ -58,7 +58,9 @@ is no SQLite fallback. Only for local development without a file override,
 set `READIUM_DEVELOPMENT=true` and specify an explicit SQLite URL.
 
 Each process permits 12 open and 4 idle connections (48 maximum across four
-processes), lifetime 5 minutes. Timeouts: connect 5 s, startup probe 8 s,
+processes). Idle connections expire after 2 minutes; the maximum connection
+lifetime is 5 minutes. These pool limits are separate from PostgreSQL's
+idle transaction timeout. Timeouts: connect 5 s, startup probe 8 s,
 lock 3 s, statement and idle transaction 15 s, socket read/write 20/10 s.
 New connections use the configured writer endpoint. The pool does not elect
 a primary or guarantee that an interrupted transaction committed.
@@ -70,8 +72,17 @@ a primary or guarantee that an interrupted transaction committed.
 - Repeating issuance for the same provider, reader and content returns the
   original license ID with current rights. For distinct acquisitions, supply
   a stable `Idempotency-Key` per acquisition. Reuse it with the same payload.
-- LCP records the initial status notification with the license. Either instance
-  can retry delivery. Re-delivery must not reset an active or revoked status.
+- LCP commits the license and a notification together, then wakes its local
+  dispatcher. The wakeup is only a hint: both hosts still poll every second
+  when idle. If one stops, the other can deliver the saved notification.
+  Re-delivery never resets the license status. A brief 404 on a new status
+  calls for another status GET, not a second license request.
+- Keep the same lending policy on both hosts. The managed configuration
+  disables renewal and return. Direct requests for disabled actions get 403,
+  even if a reader cached an old link. Purchases have no loan end. A loan
+  gets a renewal limit only when issued with `renew: true` and positive
+  `renting_days`. Turning renewal on later does not grant a missing limit.
+  Returns require `return: true` and an unexpired loan.
 - Device registration counts each device once. For renewals supply an absolute
   end time or, for a relative extension, an `Idempotency-Key` stable across
   retries. A new relative extension requires a new key.
@@ -82,17 +93,25 @@ a primary or guarantee that an interrupted transaction committed.
   finish the pending change without applying it twice. Claims expire after
   30 seconds. Conflicting changes must wait for reconciliation. Do not delete
   pending rows or issue a new key to get around a conflict.
+- While a change is unresolved, LSD returns 503 instead of serving the old
+  status, a fresh license or a list containing that status. Retry the same
+  operation or let the recovery worker finish it. A missing status is 404;
+  a database outage is not evidence of a missing license.
+- Events are ordered by timestamp, then event ID. The higher ID wins when
+  two device events share a timestamp.
 
 ## 4. Verify before routing readers
 
-With Go and native PostgreSQL tools on PATH, as a non-root user, run:
+With Go 1.21+ and native PostgreSQL tools on PATH, as a non-root user, run:
 
 ```sh
 bash scripts/test-postgres.sh -race -v
 ```
 
 This starts a disposable Unix-socket-only cluster, applies both schemas, tests
-two independent pools per service and removes the cluster on exit. Normal Go
+two independent pools per service and removes the cluster on exit. It checks
+connection limits, concurrent registration, notification recovery, a lost
+PATCH response, replay, event ordering and closed database responses. Normal Go
 tests skip these integration cases without the test socket.
 
 Before deployment, test the actual HA endpoint in staging: promote the standby

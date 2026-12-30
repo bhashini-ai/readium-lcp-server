@@ -197,8 +197,8 @@ func AddContent(w http.ResponseWriter, r *http.Request, s Server) {
 		http.Error(w, "Content ID already registered with different data", http.StatusConflict)
 		return
 	}
-	if err != nil { //if db not updated
-		problem.Error(w, r, problem.Problem{Detail: err.Error()}, http.StatusInternalServerError)
+	if err != nil {
+		http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -253,7 +253,7 @@ func GetContent(w http.ResponseWriter, r *http.Request, s Server) {
 		if err == index.ErrNotFound {
 			problem.Error(w, r, problem.Problem{Detail: "Index:" + err.Error(), Instance: contentID}, http.StatusNotFound)
 		} else {
-			problem.Error(w, r, problem.Problem{Detail: "Index:" + err.Error(), Instance: contentID}, http.StatusInternalServerError)
+			http.Error(w, "Database unavailable", http.StatusServiceUnavailable)
 		}
 		return
 	}
